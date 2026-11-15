@@ -980,6 +980,15 @@ impl State {
         out
     }
 
+    /// Every address you send from, the message's own account first, so a
+    /// reply falls back to that account when none was written to.
+    pub fn mailboxes_for(&self, path: &std::path::Path) -> Vec<Mailbox> {
+        let account = self.account_of_path(path);
+        let mut ids = self.identities();
+        ids.sort_by_key(|i| i.account.is_none() || i.account != account);
+        ids.into_iter().map(|i| i.mailbox).collect()
+    }
+
     /// The account of the folder in front, if it is in one.
     pub fn current_account(&self) -> Option<String> {
         self.folder().and_then(|f| self.account_of(&f.name))

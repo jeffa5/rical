@@ -244,14 +244,14 @@ impl Window {
                 let o = self.opened()?;
                 let (me, width, top) = {
                     let s = self.state.borrow();
-                    (s.opts.me.clone(), s.opts.wrap, s.opts.reply_top)
+                    (s.mailboxes_for(&o.path), s.opts.wrap, s.opts.reply_top)
                 };
                 let d = compose::reply(&o, &me, p.spec == "replyall", width);
                 crate::compose::open_reply(self, d, top);
             }
             "forward" => {
                 let o = self.opened()?;
-                let me = self.state.borrow().opts.me.clone();
+                let me = self.state.borrow().mailboxes_for(&o.path);
                 let mut d = compose::forward(&o, &me);
                 // the attachments go along
                 let dir = crate::compose::scratch_dir("forward");
