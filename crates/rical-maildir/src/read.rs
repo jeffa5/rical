@@ -359,6 +359,109 @@ pub fn safe_name(name: &str) -> String {
 #[allow(unused_imports)]
 use addr as _;
 
+/// The message's own images that its HTML shows by `cid:` (up to 8 MB).
+fn inline_images(msg: &mail_parser::Message<'_>, html: &str) -> Vec<crate::compose::Inline> {
+    let mut budget: usize = 8 * 1024 * 1024;
+    let mut out = Vec::new();
+    for p in msg.parts() {
+        let Some(id) = p.content_id() else { continue };
+        let id = id.trim_matches(['<', '>']);
+        if !html.contains(&format!("cid:{id}")) {
+            continue;
+        }
+        let data = p.decoded();
+        if data.len() > budget {
+            continue;
+        }
+        budget -= data.len();
+        out.push(crate::compose::Inline {
+            cid: id.to_owned(),
+            mime: p
+                .content_type()
+                .map_or("application/octet-stream".to_owned(), |c| {
+                    format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream"))
+                }),
+            data: data.to_vec(),
+        });
+    }
+    out
+}
+
+/// `html` without its `<script>` elements.
+fn without_scripts(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(i) = lower.find("<script") else {
+            out += rest;
+            return out;
+        };
+        out += &rest[..i];
+        match lower[i..].find("</script>") {
+            Some(j) => rest = &rest[i + j + "</script>".len()..],
+            None => return out,
+        }
+    }
+}
+
+fn html_part_text(msg: &mail_parser::Message<'_>) -> Option<String> {
+    msg.root().html_body().find_map(|p| {
+        p.is_content_type("text", "html")
+            .then(|| p.text().map(|t| t.into_owned()))
+            .flatten()
+    })
+}
+
+/// The HTML of a message to carry in a forward: the styles and what is
+/// inside `<body>`, scripts gone, with the images it shows by `cid:`.
+/// None if it has no HTML.
+pub fn quotable_html(path: &Path) -> Result<Option<crate::compose::Quoted>> {
+    use scraper::{Html, Selector};
+    let bytes = std::fs::read(path)?;
+    let msg = MessageParser::new()
+        .parse(&bytes)
+        .context("not a mail message")?;
+    let Some(html) = html_part_text(&msg) else {
+        return Ok(None);
+    };
+    let doc = Html::parse_document(&html);
+    let sel = |s: &str| Selector::parse(s).expect("selector");
+    let mut out = String::new();
+    for st in doc.select(&sel("style")) {
+        out += &st.html();
+    }
+    match doc.select(&sel("body")).next() {
+        Some(b) => out += &b.inner_html(),
+        None => out += &html,
+    }
+    let out = without_scripts(&out);
+    let images = inline_images(&msg, &out);
+    Ok(Some(crate::compose::Quoted { html: out, images }))
+}
+
+/// The forwarded HTML out of a saved draft that carried it.
+pub fn quoted_from_saved(path: &Path) -> Result<Option<crate::compose::Quoted>> {
+    const OPEN: &str = "<!--rical-quoted-->";
+    const CLOSE: &str = "<!--/rical-quoted-->";
+    let bytes = std::fs::read(path)?;
+    let msg = MessageParser::new()
+        .parse(&bytes)
+        .context("not a mail message")?;
+    let Some(html) = html_part_text(&msg) else {
+        return Ok(None);
+    };
+    let (Some(a), Some(b)) = (html.find(OPEN), html.find(CLOSE)) else {
+        return Ok(None);
+    };
+    if b < a {
+        return Ok(None);
+    }
+    let html = html[a + OPEN.len()..b].to_owned();
+    let images = inline_images(&msg, &html);
+    Ok(Some(crate::compose::Quoted { html, images }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

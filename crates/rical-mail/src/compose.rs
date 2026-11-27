@@ -165,6 +165,7 @@ pub struct Compose {
     spell_timer: Cell<Option<glib::SourceId>>,
     calendar: RefCell<Option<(String, String)>>,
     forwarded: Vec<PathBuf>,
+    quoted: Option<rical_maildir::compose::Quoted>,
     busy: Cell<bool>,
     pub history: RefCell<Vec<String>>,
     pending_keys: RefCell<Vec<rical_ui::binds::Key>>,
@@ -413,6 +414,7 @@ impl Compose {
             spell_timer: Cell::new(None),
             calendar: RefCell::new(d.calendar.clone()),
             forwarded: d.forwarded.clone(),
+            quoted: d.quoted.clone(),
             busy: Cell::new(false),
             history: Default::default(),
             pending_keys: Default::default(),
@@ -760,6 +762,7 @@ impl Compose {
             markdown: self.markdown.get(),
             calendar: self.calendar.borrow().clone(),
             forwarded: self.forwarded.clone(),
+            quoted: self.quoted.clone(),
         }
     }
 
@@ -796,6 +799,9 @@ impl Compose {
         );
         if self.markdown.get() {
             s += " · Markdown";
+        }
+        if self.quoted.is_some() {
+            s += " · sends the forwarded message's HTML too";
         }
         if over > 0 {
             s += &format!(

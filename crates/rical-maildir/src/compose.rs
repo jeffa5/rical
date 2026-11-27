@@ -24,6 +24,31 @@ pub enum Answer {
     Forward,
 }
 
+/// An image the quoted HTML shows by `cid:`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inline {
+    pub cid: String,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+/// The HTML of a message being forwarded, sent along as the HTML
+/// alternative (after what was written above it) with its own images.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Quoted {
+    pub html: String,
+    pub images: Vec<Inline>,
+}
+
+/// The line that starts the forwarded message in a forward's body.
+pub const FORWARD_MARK: &str = "---------- Forwarded message ----------";
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// A message being written. Addresses are text, as typed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
@@ -46,6 +71,8 @@ pub struct Draft {
     pub calendar: Option<(String, String)>,
     /// Messages to send as attachments (forwarding as an attachment).
     pub forwarded: Vec<PathBuf>,
+    /// The HTML of the message being forwarded in the body.
+    pub quoted: Option<Quoted>,
 }
 
 fn local(ts: i64) -> DateTime<Local> {
@@ -173,13 +200,14 @@ pub fn reply(o: &Opened, me: &[Mailbox], all: bool, width: usize) -> Draft {
         markdown: false,
         calendar: None,
         forwarded: Vec::new(),
+        quoted: None,
     }
 }
 
 /// The message forwarded in the body.
 pub fn forward(o: &Opened, me: &[Mailbox]) -> Draft {
     let people = |l: &[Mailbox]| addr::join(l);
-    let mut head = String::from("\n\n---------- Forwarded message ----------\n");
+    let mut head = format!("\n\n{FORWARD_MARK}\n");
     head += &format!("From: {}\n", people(&o.from));
     if let Some(d) = o.date {
         head += &format!("Date: {}\n", local(d).format("%a, %-d %b %Y at %H:%M"));
@@ -206,6 +234,11 @@ pub fn forward(o: &Opened, me: &[Mailbox]) -> Draft {
             .collect(),
         answering: Some(o.path.clone()),
         answer: Answer::Forward,
+        quoted: if o.has_html {
+            crate::read::quotable_html(&o.path).ok().flatten()
+        } else {
+            None
+        },
         ..Draft::default()
     }
 }
@@ -227,6 +260,12 @@ impl Draft {
             answer: Answer::Reply,
             calendar: None,
             forwarded: Vec::new(),
+            quoted: o
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("X-Rical-Quoted"))
+                .then(|| crate::read::quoted_from_saved(&o.path).ok().flatten())
+                .flatten(),
             markdown: o
                 .headers
                 .iter()
@@ -528,6 +567,61 @@ fn filename_params(name: &str) -> String {
 }
 
 impl Draft {
+    /// The HTML alternative of a forward: what was written (Markdown if it
+    /// is on, else paragraphs), the forwarded message's header, then its
+    /// own HTML, in a related part if it has images.
+    fn forward_html_part(&self, q: &Quoted) -> String {
+        let body = self.body.replace("\r\n", "\n");
+        let (intro, rest) = match body.find(FORWARD_MARK) {
+            Some(i) => body.split_at(i),
+            None => (body.as_str(), ""),
+        };
+        let written = if self.markdown {
+            crate::markdown::to_html(intro)
+        } else {
+            intro
+                .split("\n\n")
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| format!("<p>{}</p>\n", escape_html(p).replace('\n', "<br>\n")))
+                .collect()
+        };
+        // the mark and the header lines after it, up to a blank line
+        let header: String = rest
+            .split('\n')
+            .take_while(|l| !l.trim().is_empty())
+            .map(|l| format!("{}<br>\n", escape_html(l)))
+            .collect();
+        let html = format!(
+            "<html><body>\n{written}<div>{header}</div>\n<blockquote style=\"margin:0 0 0 .5em;padding-left:1em;border-left:2px solid #ccc\">\n<!--rical-quoted-->{}<!--/rical-quoted-->\n</blockquote>\n</body></html>",
+            q.html
+        );
+        let part = format!(
+            "Content-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\n{}\n",
+            qp(&html)
+        );
+        if q.images.is_empty() {
+            return part;
+        }
+        let rel = format!("rical-rel-{}", unique_name().replace(['.', ':'], "-"));
+        let mut out = format!(
+            "Content-Type: multipart/related; type=\"text/html\"; boundary=\"{rel}\"\n\n--{rel}\n{part}"
+        );
+        for i in &q.images {
+            out += &format!(
+                "--{rel}\nContent-Type: {}\nContent-Transfer-Encoding: base64\nContent-ID: <{}>\nContent-Disposition: inline\n\n",
+                i.mime, i.cid
+            );
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&i.data);
+            for chunk in b64.as_bytes().chunks(76) {
+                out += std::str::from_utf8(chunk).unwrap_or("");
+                out.push('\n');
+            }
+        }
+        out += &format!("--{rel}--\n");
+        out
+    }
+
     /// The message as it is sent and stored: headers, and the body as
     /// UTF-8 text, in a multipart with its attachments if it has any.
     /// It must say who it is from and to.
@@ -602,6 +696,9 @@ impl Draft {
         if self.markdown {
             head += "X-Rical-Markdown: yes\n";
         }
+        if self.quoted.is_some() {
+            head += "X-Rical-Quoted: yes\n";
+        }
         head += "MIME-Version: 1.0\n";
 
         let body = self.body.replace("\r\n", "\n");
@@ -620,6 +717,12 @@ impl Draft {
             format!(
                 "Content-Type: multipart/alternative; boundary=\"{alt}\"\n\n--{alt}\n{plain_part}--{alt}\nContent-Type: text/calendar; charset=utf-8; method={method}\nContent-Transfer-Encoding: quoted-printable\n\n{}\n--{alt}--\n",
                 qp(&ics.replace("\r\n", "\n"))
+            )
+        } else if let Some(q) = &self.quoted {
+            let alt = format!("rical-alt-{}", unique_name().replace(['.', ':'], "-"));
+            format!(
+                "Content-Type: multipart/alternative; boundary=\"{alt}\"\n\n--{alt}\n{plain_part}--{alt}\n{}--{alt}--\n",
+                self.forward_html_part(q)
             )
         } else if self.markdown {
             let alt = format!("rical-alt-{}", unique_name().replace(['.', ':'], "-"));
@@ -800,6 +903,45 @@ mod tests {
         );
         // short lines stay as they were
         assert_eq!(rewrap_overlong("> Thanks,\n> Ann", 72), "> Thanks,\n> Ann");
+    }
+
+    #[test]
+    fn forwarding_html_carries_it_with_its_images_and_survives_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orig");
+        std::fs::write(&src, "From: Ann <ann@x.example>\nTo: me@y.example\nSubject: Hi\nMIME-Version: 1.0\nContent-Type: multipart/related; boundary=B\n\n--B\nContent-Type: text/html; charset=utf-8\n\n<html><head><style>p{color:red}</style></head><body><p>Hello <b>there</b></p><img src=\"cid:logo@x\"><script>evil()</script></body></html>\n--B\nContent-Type: image/png\nContent-ID: <logo@x>\nContent-Transfer-Encoding: base64\nContent-Disposition: inline\n\niVBORw0KGgo=\n--B--\n").unwrap();
+        let o = read::open(&src).unwrap();
+        let mut d = forward(&o, &me());
+        d.to = "bo@z.example".into();
+        d.body = format!("FYI & see below\n{}", d.body);
+        let q = d.quoted.as_ref().expect("html carried");
+        assert!(q.html.contains("<b>there</b>") && q.html.contains("p{color:red}"));
+        assert!(!q.html.contains("evil()"));
+        assert_eq!(q.images.len(), 1);
+
+        let bytes = d.to_bytes(Local::now()).unwrap();
+        let m = mail_parser::MessageParser::new().parse(&bytes).unwrap();
+        let html = m.root().body_html(0).unwrap();
+        assert!(
+            html.contains("FYI &amp; see below") && html.contains("<b>there</b>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Forwarded message") && html.contains("From: Ann"),
+            "{html}"
+        );
+        let img = m
+            .parts()
+            .find(|p| p.content_id() == Some("logo@x"))
+            .unwrap();
+        assert_eq!(img.decoded().len(), 8);
+        assert!(m.root().body_text(0).unwrap().contains("Forwarded message"));
+
+        // saved as a draft and opened again, it still carries the HTML
+        let saved = dir.path().join("draft");
+        std::fs::write(&saved, &bytes).unwrap();
+        let again = Draft::from_saved(&read::open(&saved).unwrap());
+        assert_eq!(again.quoted, d.quoted);
     }
 
     #[test]

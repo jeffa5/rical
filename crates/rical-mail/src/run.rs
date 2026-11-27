@@ -255,7 +255,11 @@ impl Window {
                 let mut d = compose::forward(&o, &me);
                 // the attachments go along
                 let dir = crate::compose::scratch_dir("forward");
-                for a in o.attachments.iter().filter(|a| !a.calendar || !a.inline) {
+                let html = d.quoted.is_some();
+                for a in o.attachments.iter().filter(|a| {
+                    (!a.calendar || !a.inline)
+                        && !(html && a.inline && a.mime.starts_with("image/"))
+                }) {
                     if let Ok(bytes) = read::part_bytes(&o.path, a.part) {
                         let f = dir.join(read::safe_name(&a.name));
                         if std::fs::write(&f, bytes).is_ok() {
@@ -273,7 +277,12 @@ impl Window {
                 let o = read::open(&path).map_err(|e| format!("{e:#}"))?;
                 let mut d = Draft::from_saved(&o);
                 let dir = crate::compose::scratch_dir("draft");
-                for a in &o.attachments {
+                let html = d.quoted.is_some();
+                for a in o
+                    .attachments
+                    .iter()
+                    .filter(|a| !(html && a.inline && a.mime.starts_with("image/")))
+                {
                     if let Ok(bytes) = read::part_bytes(&o.path, a.part) {
                         let f = dir.join(read::safe_name(&a.name));
                         if std::fs::write(&f, bytes).is_ok() {
