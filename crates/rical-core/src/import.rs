@@ -365,6 +365,24 @@ mod tests {
     }
 
     #[test]
+    fn an_exchange_invite_in_gmt_standard_time_lands_at_the_right_hour() {
+        // as Calendly sends it through Exchange: a Windows zone name
+        let ics = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nPRODID:Microsoft Exchange Server 2010\r\nVERSION:2.0\r\n\
+            BEGIN:VTIMEZONE\r\nTZID:GMT Standard Time\r\nBEGIN:STANDARD\r\nDTSTART:16010101T020000\r\n\
+            TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0000\r\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\n\
+            END:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:cal-1\r\nSUMMARY:Call\r\nDTSTAMP:20261128T025908Z\r\n\
+            DTSTART;TZID=GMT Standard Time:20261201T133000\r\nDTEND;TZID=GMT Standard Time:20261201T140000\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let (_dir, v) = vdir();
+        let plan = v.plan_import(ics).unwrap();
+        let Some(crate::when::When::Zoned(start)) = plan.items[0].start else {
+            panic!("floating: {:?}", plan.items[0].start)
+        };
+        let sg = start.with_timezone(&chrono_tz::Asia::Singapore);
+        assert_eq!(sg.format("%H:%M").to_string(), "21:30");
+    }
+
+    #[test]
     fn invitation_added_then_updated_then_cancelled() {
         let (dir, mut v) = vdir();
         let plan = v.plan_import(INVITE).unwrap();

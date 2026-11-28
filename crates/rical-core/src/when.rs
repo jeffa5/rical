@@ -196,6 +196,74 @@ pub fn resolve_local(tz: Tz, ndt: NaiveDateTime) -> DateTime<Tz> {
         .unwrap_or_else(|| tz.from_utc_datetime(&ndt))
 }
 
+/// The IANA zone for a Windows zone name, as Outlook and Exchange write in
+/// `TZID` (`GMT Standard Time` is London, not Greenwich), from the CLDR
+/// mapping's main zone for each.
+fn windows_zone(name: &str) -> Option<Tz> {
+    let iana = match name.to_ascii_lowercase().as_str() {
+        "utc" | "coordinated universal time" | "greenwich standard time" => "UTC",
+        "gmt standard time" => "Europe/London",
+        "w. europe standard time" => "Europe/Berlin",
+        "central europe standard time" => "Europe/Budapest",
+        "central european standard time" => "Europe/Warsaw",
+        "romance standard time" => "Europe/Paris",
+        "e. europe standard time" => "Europe/Chisinau",
+        "gtb standard time" => "Europe/Bucharest",
+        "fle standard time" => "Europe/Kiev",
+        "russian standard time" => "Europe/Moscow",
+        "turkey standard time" => "Europe/Istanbul",
+        "w. central africa standard time" => "Africa/Lagos",
+        "south africa standard time" => "Africa/Johannesburg",
+        "egypt standard time" => "Africa/Cairo",
+        "e. africa standard time" => "Africa/Nairobi",
+        "israel standard time" | "jerusalem standard time" => "Asia/Jerusalem",
+        "arab standard time" => "Asia/Riyadh",
+        "arabian standard time" => "Asia/Dubai",
+        "arabic standard time" => "Asia/Baghdad",
+        "iran standard time" => "Asia/Tehran",
+        "pakistan standard time" => "Asia/Karachi",
+        "india standard time" => "Asia/Kolkata",
+        "sri lanka standard time" => "Asia/Colombo",
+        "nepal standard time" => "Asia/Kathmandu",
+        "bangladesh standard time" => "Asia/Dhaka",
+        "se asia standard time" => "Asia/Bangkok",
+        "china standard time" => "Asia/Shanghai",
+        "singapore standard time" => "Asia/Singapore",
+        "w. australia standard time" => "Australia/Perth",
+        "taipei standard time" => "Asia/Taipei",
+        "tokyo standard time" => "Asia/Tokyo",
+        "korea standard time" => "Asia/Seoul",
+        "aus eastern standard time" => "Australia/Sydney",
+        "e. australia standard time" => "Australia/Brisbane",
+        "aus central standard time" => "Australia/Darwin",
+        "cen. australia standard time" => "Australia/Adelaide",
+        "tasmania standard time" => "Australia/Hobart",
+        "new zealand standard time" => "Pacific/Auckland",
+        "hawaiian standard time" => "Pacific/Honolulu",
+        "alaskan standard time" => "America/Anchorage",
+        "pacific standard time" => "America/Los_Angeles",
+        "us mountain standard time" => "America/Phoenix",
+        "mountain standard time" => "America/Denver",
+        "central standard time" => "America/Chicago",
+        "canada central standard time" => "America/Regina",
+        "central america standard time" => "America/Guatemala",
+        "central standard time (mexico)" => "America/Mexico_City",
+        "eastern standard time" => "America/New_York",
+        "us eastern standard time" => "America/Indianapolis",
+        "atlantic standard time" => "America/Halifax",
+        "newfoundland standard time" => "America/St_Johns",
+        "sa pacific standard time" => "America/Bogota",
+        "sa western standard time" => "America/La_Paz",
+        "sa eastern standard time" => "America/Cayenne",
+        "e. south america standard time" => "America/Sao_Paulo",
+        "argentina standard time" => "America/Buenos_Aires",
+        "pacific sa standard time" => "America/Santiago",
+        "venezuela standard time" => "America/Caracas",
+        _ => return None,
+    };
+    Tz::from_str(iana).ok()
+}
+
 /// Parse a `TZID`, allowing vendor prefixes such as
 /// `/mozilla.org/20050126_1/Europe/London`.
 pub fn parse_tzid(tzid: &str) -> Option<Tz> {
@@ -215,10 +283,13 @@ pub fn parse_tzid(tzid: &str) -> Option<Tz> {
     }
     let found = {
         let name = tzid.trim_matches('"');
-        Tz::from_str(name).ok().or_else(|| {
-            name.match_indices('/')
-                .find_map(|(i, _)| Tz::from_str(&name[i + 1..]).ok())
-        })
+        Tz::from_str(name)
+            .ok()
+            .or_else(|| {
+                name.match_indices('/')
+                    .find_map(|(i, _)| Tz::from_str(&name[i + 1..]).ok())
+            })
+            .or_else(|| windows_zone(name))
     };
     RECENT.with(|r| {
         let mut r = r.borrow_mut();
@@ -290,6 +361,27 @@ mod tests {
 
     fn ndt(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%S").unwrap()
+    }
+
+    #[test]
+    fn windows_zone_names_are_real_zones_not_floating() {
+        // Outlook writes TZID:GMT Standard Time; 13:30 there is 21:30 in Singapore
+        let w = When::parse("20261105T133000", Some("GMT Standard Time")).unwrap();
+        let When::Zoned(dt) = w else {
+            panic!("floating: {w:?}")
+        };
+        assert_eq!(dt.timezone(), Tz::Europe__London);
+        let sg = dt.with_timezone(&Tz::Asia__Singapore);
+        assert_eq!((sg.hour(), sg.minute()), (21, 30));
+        // summer time follows the real zone, and names are not case sensitive
+        let summer = When::parse("20260705T133000", Some("\"gmt standard time\"")).unwrap();
+        let When::Zoned(s) = summer else { panic!() };
+        assert_eq!(s.with_timezone(&Tz::UTC).hour(), 12);
+        assert_eq!(
+            parse_tzid("Eastern Standard Time"),
+            Some(Tz::America__New_York)
+        );
+        assert_eq!(parse_tzid("Customized Time Zone"), None);
     }
 
     #[test]
