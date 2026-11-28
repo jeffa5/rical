@@ -52,6 +52,8 @@ pub struct Window {
     pub composes: RefCell<Vec<Rc<crate::compose::Compose>>>,
     /// The Storage view, when its tab is open.
     pub storage: RefCell<Option<Rc<crate::storage::Storage>>>,
+    /// Sets of messages being looked through, each in a tab.
+    pub reviews: RefCell<Vec<Rc<crate::review::Review>>>,
     pub history: RefCell<Vec<String>>,
     pending_keys: RefCell<Vec<rical_ui::binds::Key>>,
     /// Whether each fold in the folder list (an account, a folder with
@@ -96,6 +98,7 @@ impl Window {
         doing.append(Some("_Command Line"), Some("win.palette"));
 
         doing.append(Some("_Reload"), Some("win.run::reload"));
+        doing.append(Some("_Storage"), Some("win.run::storage"));
         main_menu.append_section(None, &doing);
         let app_items = gio::Menu::new();
         app_items.append(Some("_Preferences"), Some("win.run::settings"));
@@ -346,6 +349,7 @@ impl Window {
             tabs,
             composes: RefCell::default(),
             storage: RefCell::default(),
+            reviews: RefCell::default(),
             history: Default::default(),
             pending_keys: Default::default(),
             monitors: Default::default(),
@@ -854,6 +858,9 @@ impl Window {
         // a message being written has its own keys
         if let Some(c) = self.current_compose() {
             return c.handle_key(keyval, mods);
+        }
+        if let Some(r) = self.current_review() {
+            return r.handle_key(keyval, mods);
         }
         if let Some(s) = self.current_storage() {
             return s.handle_key(keyval, mods);
@@ -1984,6 +1991,25 @@ impl Window {
             .cloned()
     }
 
+    /// The Review tab in front, if that is the one.
+    pub fn current_review(&self) -> Option<Rc<crate::review::Review>> {
+        let page = self.tabs.selected_page()?;
+        self.reviews
+            .borrow()
+            .iter()
+            .find(|r| r.page().as_ref() == Some(&page))
+            .cloned()
+    }
+
+    /// Mail was moved from somewhere other than the Storage view: its
+    /// counts are out of date.
+    pub fn storage_changed(&self) {
+        let s = self.storage.borrow().clone();
+        if let Some(s) = s {
+            s.rescan();
+        }
+    }
+
     /// The Storage view, if its tab is the one in front.
     pub fn current_storage(&self) -> Option<Rc<crate::storage::Storage>> {
         let page = self.tabs.selected_page()?;
@@ -2010,7 +2036,7 @@ impl Window {
             let Some(w) = weak.upgrade() else { return };
             match w.current_compose() {
                 Some(c) => c.focus_first(),
-                None if w.current_storage().is_some() => {}
+                None if w.current_storage().is_some() || w.current_review().is_some() => {}
                 None => w.focus_view(),
             }
         });
@@ -2043,6 +2069,17 @@ impl Window {
                     .is_some_and(|s| s.page().as_ref() == Some(page)) =>
                 {
                     *w.storage.borrow_mut() = None;
+                    tabs.close_page_finish(page, true);
+                }
+                None if w
+                    .reviews
+                    .borrow()
+                    .iter()
+                    .any(|r| r.page().as_ref() == Some(page)) =>
+                {
+                    w.reviews
+                        .borrow_mut()
+                        .retain(|r| r.page().as_ref() != Some(page));
                     tabs.close_page_finish(page, true);
                 }
                 None => tabs.close_page_finish(page, false),

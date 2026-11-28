@@ -111,8 +111,18 @@ pub fn spawn_with(command: &str, file: &Path) -> Result<(), String> {
 }
 
 impl Window {
-    /// Run one command line, e.g. "folder Sent" or "move Archive".
+    /// Run one command line, e.g. "folder Sent" or "move Archive". A
+    /// Review tab in front takes it first (its reader's buttons say "view"
+    /// and "images" and mean its own message).
     pub fn execute(self: &Rc<Self>, line: &str) -> Result<(), String> {
+        if let Some(r) = self.current_review() {
+            return r.execute(line);
+        }
+        self.execute_list(line)
+    }
+
+    /// The same, as the list of mail takes it.
+    pub fn execute_list(self: &Rc<Self>, line: &str) -> Result<(), String> {
         let p = REGISTRY
             .parse(line, cmds::LIST)
             .map_err(|e| e.to_string())?;
@@ -747,6 +757,11 @@ impl Window {
     }
 
     fn undo(self: &Rc<Self>) -> Result<(), String> {
+        self.undo_moved().map(|_| ())
+    }
+
+    /// Undo the last step, and say where what came back to a folder now is.
+    pub(crate) fn undo_moved(self: &Rc<Self>) -> Result<Vec<std::path::PathBuf>, String> {
         let u = self
             .state
             .borrow_mut()
@@ -767,7 +782,7 @@ impl Window {
         if !back.is_empty() {
             self.toast("Moved back");
         }
-        Ok(())
+        Ok(back)
     }
 
     /// Undo one step (or each of a batch), adding where what was moved

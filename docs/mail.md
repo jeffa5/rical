@@ -255,8 +255,14 @@ Commands: `:slice sender|domain|year|age|size|…`, `:row`, `:narrow`,
 **Clearing out.** Once the right messages are picked (a sender, a year, a
 size, a folder…):
 
-- `r` (`:review`) shows them as an ordinary list in the mail tab, biggest
-  first, to read and to act on one by one. Esc comes back.
+- `r` (`:review`, or the **Review in a Tab** button) opens them in a **Review tab**: the
+  messages biggest first beside a reader. `j`/`k` move, `x` picks (`A` all, `N` none),
+  `d` moves the picked ones (else the one in front) to the Trash, `u` brings them
+  back, `h` and `I` show it as text or load its images, `q` closes the tab. On the
+  right of the breakdown, `w` (or a click) moves the keys to the biggest messages,
+  and `Enter` opens that one in a Review tab. `:review list` shows the picked messages
+  in the mail tab instead, where everything the mail view does is available; Esc
+  comes back.
 - `d` (`:cleanup`) moves them to the Trash of their account after asking. It
   says how many and how big, and can leave flagged and unread messages alone
   (on by default). It refuses to run on the whole mailbox, never touches

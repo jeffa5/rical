@@ -143,6 +143,10 @@ pub struct Storage {
     more: gtk::Label,
     biggest: gtk::ListBox,
     biggest_title: gtk::Label,
+    /// What the right-hand list shows, row for row.
+    found: RefCell<Vec<Found>>,
+    /// The right-hand list has the keys, not the breakdown.
+    on_messages: Cell<bool>,
     status: gtk::Label,
     /// How far a scan has got (folders done), and of how many; 0 of 0 when none runs.
     progress: Arc<(AtomicUsize, AtomicUsize, AtomicUsize)>,
@@ -274,7 +278,7 @@ impl Storage {
             .css_classes(["heading"])
             .build();
         let biggest = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
+            .selection_mode(gtk::SelectionMode::Single)
             .css_classes(["boxed-list"])
             .build();
         biggest.set_can_focus(false);
@@ -282,7 +286,21 @@ impl Storage {
             .orientation(gtk::Orientation::Vertical)
             .spacing(6)
             .build();
-        right.append(&biggest_title);
+        biggest_title.set_hexpand(true);
+        let review_button = gtk::Button::builder()
+            .label("Review in a Tab")
+            .tooltip_text("Look at these messages one by one in a tab of their own (r)")
+            .build();
+        let clean_button = gtk::Button::builder()
+            .label("Clean Up…")
+            .tooltip_text("Move all of these to the Trash, after asking (d)")
+            .css_classes(["destructive-action"])
+            .build();
+        let head = gtk::Box::builder().spacing(6).build();
+        head.append(&biggest_title);
+        head.append(&review_button);
+        head.append(&clean_button);
+        right.append(&head);
         right.append(&biggest);
         let right_scroll = gtk::ScrolledWindow::builder()
             .child(&right)
@@ -327,6 +345,8 @@ impl Storage {
             more,
             biggest,
             biggest_title,
+            found: RefCell::default(),
+            on_messages: Cell::new(false),
             status,
             progress: Arc::new((
                 AtomicUsize::new(0),
@@ -340,6 +360,33 @@ impl Storage {
             me: RefCell::default(),
         });
         *s.me.borrow_mut() = Rc::downgrade(&s);
+        for (button, line) in [(&review_button, "review"), (&clean_button, "cleanup")] {
+            let weak = Rc::downgrade(&s);
+            button.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade()
+                    && let Err(e) = s.execute(line)
+                {
+                    s.toast(&e);
+                }
+            });
+        }
+        let weak = Rc::downgrade(&s);
+        s.biggest.connect_row_activated(move |_, row| {
+            if let Some(s) = weak.upgrade() {
+                s.open_review(row.index() as usize);
+            }
+        });
+        // a click in either list is where the keys go
+        for (list, messages) in [(&s.list, false), (&s.biggest, true)] {
+            let click = gtk::GestureClick::new();
+            let weak = Rc::downgrade(&s);
+            click.connect_pressed(move |_, _, _, _| {
+                if let Some(s) = weak.upgrade() {
+                    s.set_pane(messages);
+                }
+            });
+            list.add_controller(click);
+        }
         for (slice, b) in &s.slice_buttons {
             let weak = Rc::downgrade(&s);
             let slice = *slice;
@@ -573,27 +620,78 @@ impl Storage {
         } else {
             "Biggest of these".to_owned()
         });
+        let at = self.biggest.selected_row().map_or(0, |r| r.index());
         while let Some(c) = self.biggest.first_child() {
             self.biggest.remove(&c);
         }
         for m in &found {
             self.biggest.append(&message_widget(m));
         }
+        if let Some(row) = self
+            .biggest
+            .row_at_index(at.min(found.len().saturating_sub(1) as i32))
+        {
+            self.biggest.select_row(Some(&row));
+        }
+        *self.found.borrow_mut() = found;
+        self.show_hint();
+    }
 
-        let hint = if self.before.borrow().is_empty() {
-            "j k move · Enter narrows to the row · Tab, 1–9, 0 or i changes how it is cut"
+    fn show_hint(&self) {
+        let hint = if self.on_messages.get() {
+            "j k move · Enter opens in a tab · w goes back to the breakdown · r reviews all · d cleans up all"
+        } else if self.before.borrow().is_empty() {
+            "j k move · Enter narrows to the row · w moves to the messages · Tab, 1–9, 0 or i changes the cut"
         } else {
-            "j k move · Enter narrows · Backspace widens · Tab, 1–9, 0 or i changes how it is cut"
+            "j k move · Enter narrows · Backspace widens · w moves to the messages · Tab, 1–9, 0 or i changes the cut"
         };
         self.status.set_label(hint);
     }
 
+    /// Which list the keys move in: the breakdown, or the messages.
+    fn set_pane(&self, messages: bool) {
+        self.on_messages.set(messages);
+        self.show_hint();
+    }
+
+    /// Count again what the index knows, after mail moved.
+    pub(crate) fn rescan(self: &Rc<Self>) {
+        self.scan();
+        self.refresh();
+    }
+
+    /// Open the biggest messages (what the right-hand list shows) in a tab,
+    /// the one at `at` showing.
+    fn open_review(self: &Rc<Self>, at: usize) {
+        let items: Vec<Item> = self
+            .found
+            .borrow()
+            .iter()
+            .map(|m| Item {
+                path: m.path.clone(),
+                size: m.size,
+                flagged: m.flagged,
+                unread: m.unread,
+                from: m.from.clone(),
+                subject: m.subject.clone(),
+                date: m.date,
+                keeper: None,
+            })
+            .collect();
+        let label = format!("the biggest of {}", self.picked_words());
+        crate::review::open(&self.main, items, &label, at);
+    }
+
     fn move_row(&self, by: &str) {
-        let n = self.rows.borrow().rows.len() as i32;
+        let (list, n) = if self.on_messages.get() {
+            (&self.biggest, self.found.borrow().len() as i32)
+        } else {
+            (&self.list, self.rows.borrow().rows.len() as i32)
+        };
         if n == 0 {
             return;
         }
-        let at = self.list.selected_row().map_or(0, |r| r.index());
+        let at = list.selected_row().map_or(0, |r| r.index());
         let to = match by {
             "next" => (at + 1).min(n - 1),
             "prev" => (at - 1).max(0),
@@ -603,16 +701,22 @@ impl Storage {
             "page-up" => (at - 10).max(0),
             _ => at,
         };
-        if let Some(row) = self.list.row_at_index(to) {
-            self.list.select_row(Some(&row));
+        if let Some(row) = list.row_at_index(to) {
+            list.select_row(Some(&row));
             // keep it in view
             row.grab_focus();
-            self.list.set_can_focus(false);
+            list.set_can_focus(false);
         }
     }
 
     /// Pick the messages of the selected row.
     fn narrow(self: &Rc<Self>) {
+        if self.on_messages.get() {
+            if let Some(at) = self.biggest.selected_row().map(|r| r.index() as usize) {
+                self.open_review(at);
+            }
+            return;
+        }
         let Some(at) = self.list.selected_row().map(|r| r.index() as usize) else {
             return;
         };
@@ -701,7 +805,12 @@ impl Storage {
                 *self.filter.borrow_mut() = next;
                 self.refresh();
             }
-            "review" => self.review(),
+            "review" => self.review(p.arg(0) == Some("list")),
+            "pane" => self.set_pane(match p.arg(0) {
+                Some("messages") => true,
+                Some("rows") => false,
+                _ => !self.on_messages.get(),
+            }),
             "cleanup" => self.cleanup()?,
             "undo" => {
                 self.main.execute("undo")?;
@@ -792,6 +901,9 @@ impl Storage {
                     size: m.size,
                     flagged: m.flagged,
                     unread: m.unread,
+                    from: m.from,
+                    subject: m.subject,
+                    date: m.date,
                     keeper,
                 };
                 if filter.duplicates {
@@ -838,18 +950,29 @@ impl Storage {
 
     /// The picked messages as a list in the mail tab, biggest first: to read,
     /// and to act on one by one, or pick some and delete.
-    fn review(self: &Rc<Self>) {
-        const MOST: usize = 3000;
-        self.find(Order::Biggest, |s, items| {
+    fn review(self: &Rc<Self>, in_list: bool) {
+        const MOST_IN_LIST: usize = 3000;
+        self.find(Order::Biggest, move |s, items| {
             if items.is_empty() {
                 s.toast("Nothing is picked");
                 return;
             }
+            if !in_list {
+                let label = s.picked_words();
+                crate::review::open(&s.main, items, &label, 0);
+                return;
+            }
             let n = items.len();
-            let paths: Vec<_> = items.into_iter().take(MOST).map(|i| i.path).collect();
+            let paths: Vec<_> = items
+                .into_iter()
+                .take(MOST_IN_LIST)
+                .map(|i| i.path)
+                .collect();
             let label = format!("storage: {}", s.picked_words());
             match s.main.show_found(&paths, &label) {
-                Ok(()) if n > MOST => s.toast(&format!("The biggest {MOST} of {n}. Esc goes back")),
+                Ok(()) if n > MOST_IN_LIST => {
+                    s.toast(&format!("The biggest {MOST_IN_LIST} of {n}. Esc goes back"))
+                }
                 Ok(()) => {}
                 Err(e) => s.toast(&e),
             }
@@ -989,11 +1112,9 @@ impl Storage {
             );
             match r {
                 "review" => {
-                    let paths: Vec<_> = chosen(&items, kf, ku).map(|i| i.path.clone()).collect();
-                    let label = format!("storage: {}", s.picked_words());
-                    if let Err(e) = s.main.show_found(&paths, &label) {
-                        s.toast(&e);
-                    }
+                    let picked: Vec<Item> = chosen(&items, kf, ku).cloned().collect();
+                    let label = s.picked_words();
+                    crate::review::open(&s.main, picked, &label, 0);
                 }
                 "go" => {
                     let work: Vec<_> = chosen(&items, kf, ku).cloned().collect();
@@ -1135,15 +1256,18 @@ impl Storage {
 
 /// One message a clean-up would act on.
 #[derive(Debug, Clone)]
-struct Item {
-    path: std::path::PathBuf,
-    size: u64,
-    flagged: bool,
-    unread: bool,
+pub(crate) struct Item {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) size: u64,
+    pub(crate) flagged: bool,
+    pub(crate) unread: bool,
+    /// What a list shows of it.
+    pub(crate) from: String,
+    pub(crate) subject: String,
+    pub(crate) date: i64,
     /// For an extra copy: the copy of the same message that stays.
-    keeper: Option<std::path::PathBuf>,
+    pub(crate) keeper: Option<std::path::PathBuf>,
 }
-
 /// What a clean-up comes to with the protections as they are set.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Tally {
@@ -1188,17 +1312,17 @@ fn tally(
 /// What was done: the undo steps, the messages that went from where they
 /// were, and what could not be.
 #[derive(Default)]
-struct Done {
-    undo: Vec<crate::state::Undo>,
-    gone: Vec<std::path::PathBuf>,
-    trashed: usize,
-    removed: usize,
-    bytes: u64,
-    missing: usize,
-    failed: Vec<String>,
+pub(crate) struct Done {
+    pub(crate) undo: Vec<crate::state::Undo>,
+    pub(crate) gone: Vec<std::path::PathBuf>,
+    pub(crate) trashed: usize,
+    pub(crate) removed: usize,
+    pub(crate) bytes: u64,
+    pub(crate) missing: usize,
+    pub(crate) failed: Vec<String>,
 }
 
-enum How {
+pub(crate) enum How {
     /// Into the Trash folder of its account.
     Trash(std::path::PathBuf),
     /// Gone, as the copy that stays has the same message.
@@ -1208,7 +1332,7 @@ enum How {
 /// Do it: move or remove each message. A message another client moved
 /// since is found again by its name; one that is gone is counted, and a
 /// copy is only removed while the copy that stays is still there, the same size.
-fn carry_out(work: Vec<(Item, How)>) -> Done {
+pub(crate) fn carry_out(work: Vec<(Item, How)>) -> Done {
     use crate::state::Undo;
     use rical_maildir::store;
     let mut d = Done::default();
@@ -1368,7 +1492,7 @@ fn row_widget(
     b.upcast()
 }
 
-fn message_widget(m: &Found) -> gtk::Widget {
+pub(crate) fn message_widget(m: &Found) -> gtk::Widget {
     let size = gtk::Label::builder()
         .label(size_text(m.size))
         .xalign(1.0)
@@ -1440,6 +1564,9 @@ mod tests {
             path: path.to_owned(),
             flagged,
             unread,
+            from: String::new(),
+            subject: String::new(),
+            date: 0,
             keeper: keeper.map(std::path::Path::to_owned),
         }
     }
@@ -1528,6 +1655,9 @@ mod tests {
         let ghost = Item {
             path: d.path().join("a/Other/cur/gone:2,S"),
             size: 5,
+            from: String::new(),
+            subject: String::new(),
+            date: 0,
             flagged: false,
             unread: false,
             keeper: None,

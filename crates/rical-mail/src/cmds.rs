@@ -5,7 +5,8 @@ use rical_ui::command::{Arg, Context, Kind, Spec};
 pub const LIST: Context = Context(1);
 pub const WRITE: Context = Context(2);
 pub const STORAGE: Context = Context(4);
-pub const ALL: Context = LIST.or(WRITE).or(STORAGE);
+pub const REVIEW: Context = Context(8);
+pub const ALL: Context = LIST.or(WRITE).or(STORAGE).or(REVIEW);
 
 const fn spec(name: &'static str, help: &'static str) -> Spec {
     Spec {
@@ -191,6 +192,7 @@ pub static SPECS: &[Spec] = &[
     spec("archive", "Move the message to the archive"),
     Spec {
         aliases: &["rm"],
+        contexts: LIST.or(REVIEW),
         ..spec(
             "delete",
             "Move the message to the trash (delete it for good from the trash)",
@@ -213,6 +215,7 @@ pub static SPECS: &[Spec] = &[
     },
     spec("flag", "Flag or unflag the message (or the picked ones)"),
     Spec {
+        contexts: LIST.or(REVIEW),
         args: &[arg(
             "which",
             Kind::Choice(&["toggle", "thread", "all", "none"]),
@@ -223,7 +226,7 @@ pub static SPECS: &[Spec] = &[
         )
     },
     Spec {
-        contexts: LIST.or(STORAGE),
+        contexts: LIST.or(STORAGE).or(REVIEW),
         ..spec("undo", "Undo the last move or mark, or clean-up")
     },
     // what is in it
@@ -270,6 +273,7 @@ pub static SPECS: &[Spec] = &[
         )
     },
     Spec {
+        contexts: LIST.or(REVIEW),
         args: &[Arg {
             name: "as",
             kind: Kind::Choice(&["html", "text", "toggle"]),
@@ -281,10 +285,13 @@ pub static SPECS: &[Spec] = &[
             "Show a message as its HTML (nothing is fetched) or as text; toggles by default",
         )
     },
-    spec(
-        "images",
-        "Load this message's images from the web (tells the sender you opened it)",
-    ),
+    Spec {
+        contexts: LIST.or(REVIEW),
+        ..spec(
+            "images",
+            "Load this message's images from the web (tells the sender you opened it)",
+        )
+    },
     spec("headers", "Show every header of the message"),
     spec("source", "Show the message as it is on disk"),
     // the outside
@@ -302,7 +309,7 @@ pub static SPECS: &[Spec] = &[
     spec("retry", "Try the messages that failed to send again"),
     // what takes up the space
     Spec {
-        contexts: LIST.or(STORAGE),
+        contexts: LIST.or(STORAGE).or(REVIEW),
         ..spec(
             "storage",
             "Show what takes up the space in the mailbox, cut by folder, sender, age, size…",
@@ -336,16 +343,22 @@ pub static SPECS: &[Spec] = &[
         )
     },
     Spec {
-        contexts: STORAGE,
+        contexts: STORAGE.or(REVIEW),
         args: &[arg(
             "which",
             Kind::Choice(&["next", "prev", "first", "last", "page-down", "page-up"]),
         )],
-        ..spec("row", "Move to another row of the breakdown")
+        ..spec(
+            "row",
+            "Move to another row of the breakdown, or message of the list",
+        )
     },
     Spec {
         contexts: STORAGE,
-        ..spec("narrow", "Look only at the messages of the selected row")
+        ..spec(
+            "narrow",
+            "Look only at the messages of the selected row (on a message: open it in a tab)",
+        )
     },
     Spec {
         contexts: STORAGE,
@@ -376,9 +389,28 @@ pub static SPECS: &[Spec] = &[
     },
     Spec {
         contexts: STORAGE,
+        args: &[Arg {
+            name: "where",
+            kind: Kind::Choice(&["tab", "list"]),
+            optional: true,
+            rest: false,
+        }],
         ..spec(
             "review",
-            "Look at the messages picked as a list, to read and act on them one by one",
+            "Look at the messages picked in a tab of their own, to read and act on them one by one (list: in the mail list instead)",
+        )
+    },
+    Spec {
+        contexts: STORAGE,
+        args: &[Arg {
+            name: "which",
+            kind: Kind::Choice(&["toggle", "rows", "messages"]),
+            optional: true,
+            rest: false,
+        }],
+        ..spec(
+            "pane",
+            "Move between the breakdown and the biggest messages beside it",
         )
     },
     Spec {
@@ -519,6 +551,7 @@ pub const HELP: rical_ui::help::Commands = rical_ui::help::Commands {
         ("list", "Mail"),
         ("write", "Writing"),
         ("storage", "Storage"),
+        ("review", "Review"),
     ],
 };
 
@@ -556,6 +589,7 @@ mod tests {
                 "list" => LIST,
                 "write" => WRITE,
                 "storage" => STORAGE,
+                "review" => REVIEW,
                 _ => ALL,
             };
             for action in keys.values().flatten() {

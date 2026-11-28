@@ -15,6 +15,7 @@ mod load;
 mod onboarding;
 mod prefs;
 mod reader;
+mod review;
 mod run;
 mod state;
 mod storage;

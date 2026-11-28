@@ -63,14 +63,25 @@ impl Log for Logger {
     }
 }
 
+/// The levels used when RUST_LOG says nothing: info and up, except from the
+/// HTML parser, which warns about every sloppy table in a newsletter ("foster
+/// parenting not implemented"): not the reader's to act on, and enough of
+/// them to fill the log and push the real entries out.
+fn filter_for(spec: &str) -> env_filter::Filter {
+    env_filter::Builder::new()
+        .filter_level(LevelFilter::Info)
+        .filter_module("html5ever", LevelFilter::Error)
+        .filter_module("markup5ever", LevelFilter::Error)
+        // what RUST_LOG gives comes last, so it wins
+        .parse(spec)
+        .build()
+}
+
 /// Start logging. Without a log file (no home folder, a read-only one)
 /// it still logs to the terminal.
 pub fn init() {
     let verbose = std::env::var_os("RUST_LOG").is_some_and(|v| !v.is_empty());
-    let filter = env_filter::Builder::new()
-        .filter_level(LevelFilter::Info)
-        .parse(&std::env::var("RUST_LOG").unwrap_or_default())
-        .build();
+    let filter = filter_for(&std::env::var("RUST_LOG").unwrap_or_default());
     let file = path().and_then(|p| {
         std::fs::create_dir_all(p.parent()?).ok()?;
         if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES) {
@@ -96,4 +107,25 @@ pub fn tail(lines: usize) -> String {
     };
     let all = text.lines().collect::<Vec<_>>();
     all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed(f: &env_filter::Filter, target: &str, level: Level) -> bool {
+        f.enabled(&Metadata::builder().target(target).level(level).build())
+    }
+
+    #[test]
+    fn the_html_parsers_warnings_stay_out_unless_asked_for() {
+        let f = filter_for("");
+        assert!(allowed(&f, "rical_mail::run", Level::Warn));
+        assert!(allowed(&f, "rical_mail::run", Level::Info));
+        assert!(!allowed(&f, "html5ever::tree_builder", Level::Warn));
+        assert!(allowed(&f, "html5ever::tree_builder", Level::Error));
+        // RUST_LOG still wins
+        let f = filter_for("html5ever=warn");
+        assert!(allowed(&f, "html5ever::tree_builder", Level::Warn));
+    }
 }
