@@ -415,6 +415,19 @@ pub static SPECS: &[Spec] = &[
     },
     Spec {
         contexts: STORAGE,
+        args: &[Arg {
+            name: "how",
+            kind: Kind::Choice(&["on", "off", "toggle"]),
+            optional: true,
+            rest: false,
+        }],
+        ..spec(
+            "hide-trash",
+            "Leave the Trash folders out of the totals and lists, or put them back",
+        )
+    },
+    Spec {
+        contexts: STORAGE,
         ..spec(
             "cleanup",
             "Move the messages picked to the Trash (asks first; undo brings them back)",

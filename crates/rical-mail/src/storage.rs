@@ -154,6 +154,9 @@ pub struct Storage {
     pub history: RefCell<Vec<String>>,
     pending_keys: RefCell<Vec<rical_ui::binds::Key>>,
     quiet: Cell<bool>,
+    /// Leave the Trash folders out of every total and list.
+    hide_trash: Cell<bool>,
+    trash_toggle: gtk::CheckButton,
     me: RefCell<std::rc::Weak<Storage>>,
 }
 
@@ -202,6 +205,12 @@ impl Storage {
             .build();
         let top = gtk::Box::builder().spacing(12).build();
         top.append(&summary);
+        let trash_toggle = gtk::CheckButton::builder()
+            .label("Hide Trash")
+            .tooltip_text("Leave the Trash folders out of the totals and lists (T)")
+            .valign(gtk::Align::Center)
+            .build();
+        top.append(&trash_toggle);
         top.append(&scanning);
         root.append(&top);
 
@@ -357,9 +366,19 @@ impl Storage {
             history: RefCell::default(),
             pending_keys: RefCell::default(),
             quiet: Cell::new(false),
+            hide_trash: Cell::new(false),
+            trash_toggle,
             me: RefCell::default(),
         });
         *s.me.borrow_mut() = Rc::downgrade(&s);
+        let weak = Rc::downgrade(&s);
+        s.trash_toggle.connect_toggled(move |t| {
+            if let Some(s) = weak.upgrade()
+                && !s.quiet.get()
+            {
+                s.set_hide_trash(t.is_active());
+            }
+        });
         for (button, line) in [(&review_button, "review"), (&clean_button, "cleanup")] {
             let weak = Rc::downgrade(&s);
             button.connect_clicked(move |_| {
@@ -537,7 +556,16 @@ impl Storage {
             return;
         };
         let now = chrono::Utc::now().timestamp();
-        let filter = self.filter.borrow().clone();
+        // what was picked, and with the Trash left out if that is asked for
+        let picked = self.filter.borrow().clone();
+        let filter = Filter {
+            exclude: if self.hide_trash.get() {
+                self.trash_folders()
+            } else {
+                Vec::new()
+            },
+            ..picked.clone()
+        };
         let slice = self.slice.get();
         let b = storage::breakdown(&dir, &filter, slice, now, SHOWN);
         let root = self.mail_root();
@@ -559,7 +587,10 @@ impl Storage {
         while let Some(c) = self.chips.first_child() {
             self.chips.remove(&c);
         }
-        let words = chips(&filter, &root);
+        let mut words = chips(&picked, &root);
+        if self.hide_trash.get() {
+            words.push("not in the Trash".to_owned());
+        }
         self.chips.set_visible(!words.is_empty());
         for w in &words {
             let l = gtk::Label::builder()
@@ -615,7 +646,7 @@ impl Storage {
 
         // the biggest messages of what is picked
         let found = storage::messages(&dir, &filter, Order::Biggest, BIGGEST);
-        self.biggest_title.set_label(&if filter.is_empty() {
+        self.biggest_title.set_label(&if words.is_empty() {
             "Biggest messages".to_owned()
         } else {
             "Biggest of these".to_owned()
@@ -806,6 +837,11 @@ impl Storage {
                 self.refresh();
             }
             "review" => self.review(p.arg(0) == Some("list")),
+            "hide-trash" => self.set_hide_trash(match p.arg(0) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => !self.hide_trash.get(),
+            }),
             "pane" => self.set_pane(match p.arg(0) {
                 Some("messages") => true,
                 Some("rows") => false,
@@ -835,6 +871,27 @@ impl Storage {
             other => return Err(format!("“{other}” is for the list of mail")),
         }
         Ok(())
+    }
+
+    /// The Trash folders of every account.
+    fn trash_folders(&self) -> Vec<std::path::PathBuf> {
+        use rical_maildir::store::Role;
+        self.state
+            .borrow()
+            .folders
+            .iter()
+            .filter(|f| f.role == Role::Trash)
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// Leave the Trash folders out of the totals and lists, or put them back.
+    fn set_hide_trash(self: &Rc<Self>, on: bool) {
+        self.hide_trash.set(on);
+        self.quiet.set(true);
+        self.trash_toggle.set_active(on);
+        self.quiet.set(false);
+        self.refresh();
     }
 
     /// Folders a clean-up never touches: Drafts and the Trash.
