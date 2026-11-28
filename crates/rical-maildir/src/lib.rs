@@ -12,6 +12,7 @@ pub mod invite;
 pub mod markdown;
 pub mod read;
 pub mod search;
+pub mod storage;
 pub mod store;
 pub mod text;
 pub mod thread;

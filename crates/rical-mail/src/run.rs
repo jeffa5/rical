@@ -388,6 +388,7 @@ impl Window {
                     .present(Some(&self.window));
             }
             "tab" => self.tab_command(p.arg(0).unwrap_or("next"))?,
+            "storage" => crate::storage::open(self),
             "tab-close" => match self.current_compose() {
                 Some(c) => c.execute("discard")?,
                 None => return Err("the mail tab stays; close the window with :quit".into()),

@@ -170,7 +170,7 @@ fn unlines(s: String) -> Vec<String> {
 }
 
 /// The index of message headers kept in `dir`.
-fn open_index(dir: &Path) -> rical_index::Index {
+pub(crate) fn open_index(dir: &Path) -> rical_index::Index {
     rical_index::Index::open(Some(&dir.join("headers.sqlite")), VERSION, TABLES)
 }
 

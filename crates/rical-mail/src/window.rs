@@ -50,6 +50,8 @@ pub struct Window {
     /// The mail view and the messages being written, as tabs.
     pub tabs: adw::TabView,
     pub composes: RefCell<Vec<Rc<crate::compose::Compose>>>,
+    /// The Storage view, when its tab is open.
+    pub storage: RefCell<Option<Rc<crate::storage::Storage>>>,
     pub history: RefCell<Vec<String>>,
     pending_keys: RefCell<Vec<rical_ui::binds::Key>>,
     /// Whether each fold in the folder list (an account, a folder with
@@ -343,6 +345,7 @@ impl Window {
             toasts,
             tabs,
             composes: RefCell::default(),
+            storage: RefCell::default(),
             history: Default::default(),
             pending_keys: Default::default(),
             monitors: Default::default(),
@@ -851,6 +854,9 @@ impl Window {
         // a message being written has its own keys
         if let Some(c) = self.current_compose() {
             return c.handle_key(keyval, mods);
+        }
+        if let Some(s) = self.current_storage() {
+            return s.handle_key(keyval, mods);
         }
         if self.window.visible_dialog().is_some() {
             return Proceed;
@@ -1978,6 +1984,15 @@ impl Window {
             .cloned()
     }
 
+    /// The Storage view, if its tab is the one in front.
+    pub fn current_storage(&self) -> Option<Rc<crate::storage::Storage>> {
+        let page = self.tabs.selected_page()?;
+        self.storage
+            .borrow()
+            .clone()
+            .filter(|s| s.page().as_ref() == Some(&page))
+    }
+
     /// Put a message being written in a tab of its own, and go to it.
     pub fn add_tab(self: &Rc<Self>, c: &Rc<crate::compose::Compose>) {
         let page = self.tabs.append(&c.root);
@@ -1995,6 +2010,7 @@ impl Window {
             let Some(w) = weak.upgrade() else { return };
             match w.current_compose() {
                 Some(c) => c.focus_first(),
+                None if w.current_storage().is_some() => {}
                 None => w.focus_view(),
             }
         });
@@ -2020,6 +2036,15 @@ impl Window {
                     tabs.close_page_finish(page, true);
                 }
                 // the mail view stays
+                None if w
+                    .storage
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.page().as_ref() == Some(page)) =>
+                {
+                    *w.storage.borrow_mut() = None;
+                    tabs.close_page_finish(page, true);
+                }
                 None => tabs.close_page_finish(page, false),
             }
             glib::Propagation::Stop

@@ -222,6 +222,25 @@ Searching is configurable with `search`:
 `Esc` leaves the results and goes back to where you were; `F5` runs the
 search again.
 
+## Storage
+
+`gS` (or `:storage`) opens a **Storage** tab: where the space in your mail
+goes. It reads the header index (the cache rical-mail already keeps), so it
+answers at once even for tens of thousands of messages, and it changes
+nothing. The first time, it counts every folder it has not read yet in the
+background (the corner says "12 of 638 folders counted"; `s` counts again).
+
+The mailbox is cut one way at a time: **Folders**, **Senders**, **Domains**,
+**Years**, **Age**, **Size**, **Attachments**, **State** (flagged, unread,
+answered, read). `Tab` or `1`–`8` change the cut, `j`/`k` move, and `Enter`
+narrows everything to the selected row (all of one sender, then cut that by
+year…). The words under the tabs say what is picked; `Backspace` widens by one
+step and `H` goes back to everything. The right side lists the biggest
+messages of what is picked.
+
+Commands: `:slice sender|domain|year|age|size|…`, `:row`, `:narrow`,
+`:widen [all]`, `:scan`; `q` closes the tab.
+
 ## Accounts and tabs
 
 **Accounts.** When your mail is in accounts (`work/INBOX`, `home/INBOX`,

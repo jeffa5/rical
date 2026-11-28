@@ -4,7 +4,8 @@ use rical_ui::command::{Arg, Context, Kind, Spec};
 
 pub const LIST: Context = Context(1);
 pub const WRITE: Context = Context(2);
-pub const ALL: Context = LIST.or(WRITE);
+pub const STORAGE: Context = Context(4);
+pub const ALL: Context = LIST.or(WRITE).or(STORAGE);
 
 const fn spec(name: &'static str, help: &'static str) -> Spec {
     Spec {
@@ -294,6 +295,70 @@ pub static SPECS: &[Spec] = &[
         "Take back the message just sent, if it is still held back, and reopen it",
     ),
     spec("retry", "Try the messages that failed to send again"),
+    // what takes up the space
+    Spec {
+        contexts: LIST.or(STORAGE),
+        ..spec(
+            "storage",
+            "Show what takes up the space in the mailbox, cut by folder, sender, age, size…",
+        )
+    },
+    Spec {
+        contexts: STORAGE,
+        args: &[Arg {
+            name: "by",
+            kind: Kind::Choice(&[
+                "next",
+                "prev",
+                "folder",
+                "sender",
+                "domain",
+                "year",
+                "age",
+                "size",
+                "attachments",
+                "state",
+            ]),
+            optional: true,
+            rest: false,
+        }],
+        ..spec(
+            "slice",
+            "Cut the messages another way (a number 1–8 also works)",
+        )
+    },
+    Spec {
+        contexts: STORAGE,
+        args: &[arg(
+            "which",
+            Kind::Choice(&["next", "prev", "first", "last", "page-down", "page-up"]),
+        )],
+        ..spec("row", "Move to another row of the breakdown")
+    },
+    Spec {
+        contexts: STORAGE,
+        ..spec("narrow", "Look only at the messages of the selected row")
+    },
+    Spec {
+        contexts: STORAGE,
+        args: &[Arg {
+            name: "how",
+            kind: Kind::Choice(&["all"]),
+            optional: true,
+            rest: false,
+        }],
+        ..spec(
+            "widen",
+            "Undo the last narrowing (all: back to the whole mailbox)",
+        )
+    },
+    Spec {
+        contexts: STORAGE,
+        ..spec(
+            "scan",
+            "Count the folders that have not been counted yet, and what changed",
+        )
+    },
     Spec {
         aliases: &["preferences", "prefs"],
         contexts: ALL,
@@ -421,7 +486,11 @@ pub static SPECS: &[Spec] = &[
 pub const HELP: rical_ui::help::Commands = rical_ui::help::Commands {
     specs: SPECS,
     all: ALL,
-    views: &[("list", "Mail"), ("write", "Writing")],
+    views: &[
+        ("list", "Mail"),
+        ("write", "Writing"),
+        ("storage", "Storage"),
+    ],
 };
 
 #[cfg(test)]

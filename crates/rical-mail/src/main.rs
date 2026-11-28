@@ -17,6 +17,7 @@ mod prefs;
 mod reader;
 mod run;
 mod state;
+mod storage;
 mod window;
 
 pub const APP_ID: &str = "net.jeffas.Rical.Mail";
