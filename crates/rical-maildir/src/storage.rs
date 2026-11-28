@@ -37,6 +37,13 @@ pub struct Filter {
     pub unread: Option<bool>,
     pub flagged: Option<bool>,
     pub answered: Option<bool>,
+    /// Came through this mailing list (its List-Id); empty is none.
+    pub list: Option<String>,
+    /// Sent in bulk (a list, an unsubscribe link, a machine) or not.
+    pub bulk: Option<bool>,
+    /// Has an attachment of this kind (see [`kind_of`]); only known of the
+    /// big messages [`analyse`] has looked inside.
+    pub kind: Option<String>,
     /// Only messages whose Message-ID is also in another place.
     pub duplicates: bool,
 }
@@ -60,20 +67,29 @@ pub enum Slice {
     /// Size bands: small to over 10 MB.
     Size,
     Attachments,
+    /// The mailing list it came through.
+    List,
+    /// What kind of files are attached (of the big messages looked inside).
+    Type,
     /// Flagged, unread, answered, or just read.
     State,
+    /// Ready-made ways of picking what is probably not needed.
+    Ideas,
 }
 
 impl Slice {
-    pub const ALL: [Slice; 8] = [
+    pub const ALL: [Slice; 11] = [
         Slice::Folder,
         Slice::Sender,
         Slice::Domain,
+        Slice::List,
         Slice::Year,
         Slice::Age,
         Slice::Size,
         Slice::Attachments,
+        Slice::Type,
         Slice::State,
+        Slice::Ideas,
     ];
 
     pub fn name(self) -> &'static str {
@@ -85,6 +101,9 @@ impl Slice {
             Slice::Age => "age",
             Slice::Size => "size",
             Slice::Attachments => "attachments",
+            Slice::List => "list",
+            Slice::Type => "type",
+            Slice::Ideas => "ideas",
             Slice::State => "state",
         }
     }
@@ -221,6 +240,21 @@ fn clause(f: &Filter) -> (String, Vec<Value>) {
         sql.push("unread = ?".into());
         args.push(Value::Integer(u.into()));
     }
+    if let Some(l) = &f.list {
+        sql.push("list_id = ?".into());
+        args.push(Value::Text(l.to_lowercase()));
+    }
+    if let Some(b) = f.bulk {
+        sql.push("bulk = ?".into());
+        args.push(Value::Integer(b.into()));
+    }
+    if let Some(k) = &f.kind {
+        sql.push(
+            "EXISTS (SELECT 1 FROM parts WHERE pfolder = folder AND pname = name AND kind = ?)"
+                .into(),
+        );
+        args.push(Value::Text(k.clone()));
+    }
     for (want, letter) in [(f.flagged, 'F'), (f.answered, 'R')] {
         if let Some(on) = want {
             sql.push(format!(
@@ -277,6 +311,9 @@ fn key_sql(slice: Slice, now: i64) -> (String, Vec<Value>) {
             (format!("CASE {whens}ELSE {} END", SIZE_BANDS.len()), args)
         }
         Slice::Attachments => ("attachments".into(), vec![]),
+        Slice::List => ("list_id".into(), vec![]),
+        Slice::Type => ("kind".into(), vec![]),
+        Slice::Ideas => ("0".into(), vec![]),
         Slice::State => (
             format!(
                 "CASE WHEN ({FLAGS}) LIKE '%F%' THEN 0 WHEN unread = 1 THEN 1 \
@@ -309,6 +346,13 @@ fn label(slice: Slice, key: &str) -> String {
             .unwrap_or(&"read")
             .to_string(),
         Slice::Sender | Slice::Domain if key.is_empty() => "(unknown)".into(),
+        Slice::List if key.is_empty() => "(not a list)".into(),
+        Slice::Type => kind_label(key).into(),
+        Slice::Ideas => IDEAS
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(key, |(_, l)| l)
+            .to_owned(),
         _ => key.to_owned(),
     }
 }
@@ -349,6 +393,9 @@ pub fn narrow(f: &Filter, slice: Slice, key: &str, now: i64) -> Filter {
                 .map(|(b, _)| *b);
         }
         Slice::Attachments => f.attachments = Some(key == "1"),
+        Slice::List => f.list = Some(key.to_owned()),
+        Slice::Type => f.kind = Some(key.to_owned()),
+        Slice::Ideas => return idea_filter(&f, key, now),
         Slice::State => match n {
             0 => f.flagged = Some(true),
             1 => {
@@ -388,15 +435,51 @@ pub fn breakdown(dir: &Path, f: &Filter, slice: Slice, now: i64, limit: usize) -
             |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
         )
         .unwrap_or_default();
+    if slice == Slice::Ideas {
+        let mut rows: Vec<Row> = Vec::new();
+        for (key, label) in IDEAS {
+            let (wh, args) = clause(&idea_filter(f, key, now));
+            let (n, b) = conn
+                .query_row(
+                    &format!("SELECT count(*), coalesce(sum(size), 0) FROM messages {wh}"),
+                    params_from_iter(args.iter()),
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+                )
+                .unwrap_or_default();
+            if n > 0 {
+                rows.push(Row {
+                    key: key.to_owned(),
+                    label: label.to_owned(),
+                    messages: n,
+                    bytes: b,
+                });
+            }
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
+        return Breakdown {
+            rows,
+            messages: totals.0,
+            bytes: totals.1,
+            more: 0,
+        };
+    }
     let (key, kargs) = key_sql(slice, now);
-    let order = if slice.ordered() {
-        "k"
-    } else {
-        "sum(size) DESC, k"
-    };
     // `k` is a number for the banded slices, text or a blob otherwise
+    let (from, bytes) = if slice == Slice::Type {
+        (
+            "messages JOIN parts ON pfolder = folder AND pname = name",
+            "pbytes",
+        )
+    } else {
+        ("messages", "size")
+    };
+    let order = if slice.ordered() {
+        "k".to_owned()
+    } else {
+        format!("sum({bytes}) DESC, k")
+    };
     let sql = format!(
-        "SELECT {key} AS k, count(*), coalesce(sum(size), 0) FROM messages {wh} GROUP BY k ORDER BY {order}"
+        "SELECT {key} AS k, count(*), coalesce(sum({bytes}), 0) FROM {from} {wh} GROUP BY k ORDER BY {order}"
     );
     let args: Vec<Value> = kargs.into_iter().chain(wargs).collect();
     let all = conn
@@ -568,6 +651,192 @@ pub fn extras(dir: &Path, account: &dyn Fn(&Path) -> String, f: &Filter) -> Vec<
             Some(Extra { copy, keeper })
         })
         .collect()
+}
+
+/// Ready-made ways of picking what is probably not needed, as
+/// (key, what it picks). Each narrows what is picked now.
+pub const IDEAS: [(&str, &str); 6] = [
+    (
+        "bulk-unanswered",
+        "Bulk mail over a year old that you never answered",
+    ),
+    ("bulk-unread", "Unread bulk mail over three months old"),
+    ("big-attachments", "Messages with attachments over 5 MB"),
+    ("big-old", "Messages over 1 MB and over two years old"),
+    ("old-read", "Read, unflagged mail over five years old"),
+    ("lists", "Everything that came through a mailing list"),
+];
+
+/// `base` narrowed by one of the [`IDEAS`].
+pub fn idea_filter(base: &Filter, key: &str, now: i64) -> Filter {
+    let mut f = base.clone();
+    let years = |n: i64| now - n * 365 * DAY;
+    match key {
+        "bulk-unanswered" => {
+            f.bulk = Some(true);
+            f.answered = Some(false);
+            f.before = Some(years(1));
+        }
+        "bulk-unread" => {
+            f.bulk = Some(true);
+            f.unread = Some(true);
+            f.before = Some(now - 91 * DAY);
+        }
+        "big-attachments" => {
+            f.attachments = Some(true);
+            f.larger = Some(5 << 20);
+        }
+        "big-old" => {
+            f.larger = Some(1 << 20);
+            f.before = Some(years(2));
+        }
+        "old-read" => {
+            f.unread = Some(false);
+            f.flagged = Some(false);
+            f.before = Some(years(5));
+        }
+        "lists" => f.bulk = Some(true),
+        _ => {}
+    }
+    f
+}
+
+/// What kind of file an attachment is, from its type and its name.
+pub fn kind_of(mime: &str, filename: &str) -> &'static str {
+    let mime = mime.to_lowercase();
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default();
+    match (mime.as_str(), ext.as_str()) {
+        (m, _) if m.starts_with("image/") => "image",
+        (m, _) if m.starts_with("video/") => "video",
+        (m, _) if m.starts_with("audio/") => "audio",
+        ("application/pdf", _) | (_, "pdf") => "pdf",
+        ("message/rfc822", _) | (_, "eml") => "message",
+        ("text/calendar", _) | (_, "ics") => "calendar",
+        (_, "doc" | "docx" | "odt" | "rtf" | "pages") => "document",
+        (_, "xls" | "xlsx" | "ods" | "csv" | "numbers") => "spreadsheet",
+        (_, "ppt" | "pptx" | "odp" | "key") => "presentation",
+        (_, "jpg" | "jpeg" | "png" | "gif" | "heic" | "bmp" | "tif" | "tiff" | "webp") => "image",
+        (_, "mp4" | "mov" | "avi" | "mkv" | "wmv") => "video",
+        (_, "mp3" | "wav" | "m4a" | "flac") => "audio",
+        (_, "zip" | "gz" | "tgz" | "7z" | "rar" | "tar" | "bz2") => "archive",
+        (m, _) if m.contains("zip") || m.contains("compressed") || m.contains("tar") => "archive",
+        (m, _) if m.contains("word") => "document",
+        (m, _) if m.contains("excel") || m.contains("spreadsheet") => "spreadsheet",
+        (m, _) if m.contains("powerpoint") || m.contains("presentation") => "presentation",
+        _ => "other",
+    }
+}
+
+/// A kind as a heading: "image" is "Images".
+pub fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "image" => "Images",
+        "video" => "Video",
+        "audio" => "Audio",
+        "pdf" => "PDFs",
+        "message" => "Forwarded messages",
+        "calendar" => "Calendar files",
+        "document" => "Documents",
+        "spreadsheet" => "Spreadsheets",
+        "presentation" => "Presentations",
+        "archive" => "Archives",
+        _ => "Other files",
+    }
+}
+
+/// Messages at least this big are looked inside for their attachments:
+/// smaller ones are too small to matter, and a list that reads every message
+/// in full would read the whole mailbox.
+pub const ANALYSE_FROM: i64 = 256 * 1024;
+
+/// How many big messages have not been looked inside yet.
+pub fn pending_analysis(dir: &Path) -> usize {
+    let index = cache::open_index(dir);
+    let conn = index.conn();
+    conn.query_row(
+        "SELECT count(*) FROM messages WHERE size >= ?1 AND NOT EXISTS \
+         (SELECT 1 FROM analysed WHERE afolder = folder AND aname = name)",
+        [ANALYSE_FROM],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0) as usize
+}
+
+/// Look inside the big messages not looked inside yet, for the size and
+/// kind of each attachment, and keep that in the index. `progress` is told
+/// (done, total) after each batch, and stops it by returning false.
+pub fn analyse(dir: &Path, mut progress: impl FnMut(usize, usize) -> bool) {
+    let index = cache::open_index(dir);
+    let todo: Vec<(Vec<u8>, String, PathBuf)> = {
+        let conn = index.conn();
+        // what went from the mailbox goes from here too
+        let _ = conn.execute_batch(
+            "DELETE FROM parts WHERE NOT EXISTS (SELECT 1 FROM messages WHERE folder = pfolder AND name = pname);
+             DELETE FROM analysed WHERE NOT EXISTS (SELECT 1 FROM messages WHERE folder = afolder AND name = aname);",
+        );
+        conn.prepare(
+            "SELECT folder, name, sub, file FROM messages WHERE size >= ?1 AND NOT EXISTS \
+             (SELECT 1 FROM analysed WHERE afolder = folder AND aname = name) ORDER BY size DESC",
+        )
+        .and_then(|mut st| {
+            st.query_map([ANALYSE_FROM], |r| {
+                let folder: Vec<u8> = r.get(0)?;
+                let (sub, file): (String, String) = (r.get(2)?, r.get(3)?);
+                let path = rical_index::path(folder.clone()).join(sub).join(file);
+                Ok((folder, r.get(1)?, path))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default()
+    };
+    let total = todo.len();
+    let mut done = 0;
+    for batch in todo.chunks(48) {
+        let looked = rical_index::on_every_core(batch, |(_, _, path)| parts_of(path));
+        {
+            let mut conn = index.conn();
+            let Ok(tx) = conn.transaction() else { return };
+            for ((folder, name, _), parts) in batch.iter().zip(looked) {
+                // a file that is gone or unreadable is left to try again
+                let Some(parts) = parts else { continue };
+                for (kind, filename, bytes) in parts {
+                    let _ = tx.execute(
+                        "INSERT INTO parts (pfolder, pname, kind, filename, pbytes) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        rical_index::rusqlite::params![folder, name, kind, filename, bytes as i64],
+                    );
+                }
+                let _ = tx.execute(
+                    "INSERT OR REPLACE INTO analysed (afolder, aname) VALUES (?1, ?2)",
+                    rical_index::rusqlite::params![folder, name],
+                );
+            }
+            let _ = tx.commit();
+        }
+        done += batch.len();
+        if !progress(done, total) {
+            return;
+        }
+    }
+}
+
+/// (kind, file name, bytes) of each attachment of a message file.
+fn parts_of(path: &Path) -> Option<Vec<(&'static str, String, usize)>> {
+    let bytes = std::fs::read(path).ok()?;
+    let msg = mail_parser::MessageParser::new().parse(&bytes)?;
+    Some(
+        msg.attachments()
+            .map(|p| {
+                let name = p.attachment_name().unwrap_or_default().to_owned();
+                let mime = p.content_type().map_or(String::new(), |c| {
+                    format!("{}/{}", c.ctype(), c.subtype().unwrap_or(""))
+                });
+                (kind_of(&mime, &name), name, p.decoded_len())
+            })
+            .collect(),
+    )
 }
 
 /// The folders the index has listed (by their paths): the others are not in
@@ -753,7 +1022,11 @@ mod tests {
         let all = Filter::default();
         let b = breakdown(&cache, &all, Slice::Folder, NOW, 10);
         assert_eq!(b.messages, 6);
-        for s in Slice::ALL {
+        // (what is attached and the ideas overlap, or cover only part)
+        for s in Slice::ALL
+            .into_iter()
+            .filter(|s| !matches!(s, Slice::Type | Slice::Ideas))
+        {
             let b = breakdown(&cache, &all, s, NOW, 100);
             assert_eq!(b.rows.iter().map(|r| r.messages).sum::<u64>(), 6, "{s:?}");
             assert_eq!(
@@ -1002,6 +1275,176 @@ mod tests {
         assert_eq!(extras(&cache, &acct(&root), &f).len(), 1);
     }
 
+    fn raw(extra: &str, id: &str, date: i64, parts: &[(&str, &str, usize)]) -> String {
+        let d = chrono::DateTime::from_timestamp(date, 0)
+            .unwrap()
+            .to_rfc2822();
+        let mut s = format!(
+            "From: A <a@x.example>\nTo: me@x\nSubject: s\nMessage-ID: <{id}>\nDate: {d}\n{extra}MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=B\n\n--B\nContent-Type: text/plain\n\nhi\n"
+        );
+        for (mime, name, n) in parts {
+            let body = "QUJD".repeat(*n / 4);
+            s += &format!(
+                "--B\nContent-Type: {mime}; name=\"{name}\"\nContent-Disposition: attachment; filename=\"{name}\"\nContent-Transfer-Encoding: base64\n\n{body}\n"
+            );
+        }
+        s + "--B--\n"
+    }
+
+    #[test]
+    fn lists_and_bulk_mail_are_told_from_the_headers() {
+        let (_d, _root, cache, _f) = accounts(&[(
+            "a/INBOX",
+            &[
+                (
+                    "S",
+                    raw(
+                        "List-Id: Rust Users <users.rust.example>\n",
+                        "l1@x",
+                        NOW - DAY,
+                        &[],
+                    ),
+                ),
+                (
+                    "S",
+                    raw("List-Unsubscribe: <mailto:u@x>\n", "l2@x", NOW - DAY, &[]),
+                ),
+                ("S", raw("Precedence: bulk\n", "l3@x", NOW - DAY, &[])),
+                ("S", raw("Auto-Submitted: no\n", "l4@x", NOW - DAY, &[])),
+                ("S", raw("", "l5@x", NOW - DAY, &[])),
+            ],
+        )]);
+        let b = breakdown(&cache, &Filter::default(), Slice::List, NOW, 9);
+        let keys: Vec<(&str, u64)> = b
+            .rows
+            .iter()
+            .map(|r| (r.key.as_str(), r.messages))
+            .collect();
+        assert!(keys.contains(&("users.rust.example", 1)), "{keys:?}");
+        assert!(keys.contains(&("", 4)), "{keys:?}");
+        let bulk = |on| {
+            let f = Filter {
+                bulk: Some(on),
+                ..Filter::default()
+            };
+            breakdown(&cache, &f, Slice::Folder, NOW, 9).messages
+        };
+        assert_eq!((bulk(true), bulk(false)), (3, 2));
+        let f = narrow(&Filter::default(), Slice::List, "users.rust.example", NOW);
+        assert_eq!(breakdown(&cache, &f, Slice::Folder, NOW, 9).messages, 1);
+    }
+
+    #[test]
+    fn big_messages_are_looked_inside_for_what_is_attached() {
+        let big = raw(
+            "",
+            "b1@x",
+            NOW - 3 * 365 * DAY,
+            &[
+                ("application/pdf", "scan.pdf", 300_000),
+                ("image/jpeg", "me.jpg", 120_000),
+            ],
+        );
+        let zip = raw(
+            "",
+            "b2@x",
+            NOW - DAY,
+            &[("application/zip", "all.zip", 400_000)],
+        );
+        let small = raw(
+            "",
+            "s1@x",
+            NOW - DAY,
+            &[("application/pdf", "tiny.pdf", 100)],
+        );
+        let (_d, _root, cache, _f) =
+            accounts(&[("a/INBOX", &[("S", big), ("S", zip), ("S", small)])]);
+        assert_eq!(pending_analysis(&cache), 2);
+        let mut steps = Vec::new();
+        analyse(&cache, |done, total| {
+            steps.push((done, total));
+            true
+        });
+        assert_eq!(steps.last(), Some(&(2, 2)));
+        assert_eq!(pending_analysis(&cache), 0);
+        // nothing left to do the second time
+        analyse(&cache, |_, _| panic!("nothing to look at"));
+
+        let all = Filter::default();
+        let b = breakdown(&cache, &all, Slice::Type, NOW, 9);
+        let kinds: Vec<(&str, u64)> = b
+            .rows
+            .iter()
+            .map(|r| (r.key.as_str(), r.messages))
+            .collect();
+        // biggest first: the zip, then the pdf, then the jpeg; the small message was not looked at
+        assert_eq!(
+            kinds,
+            [("archive", 1), ("pdf", 1), ("image", 1)],
+            "{kinds:?}"
+        );
+        assert!(
+            b.rows[0].bytes >= 290_000 && b.rows[0].bytes <= 310_000,
+            "{}",
+            b.rows[0].bytes
+        );
+        assert_eq!(b.rows[0].label, "Archives");
+
+        // drilling into a kind picks the messages that have one
+        let f = narrow(&all, Slice::Type, "pdf", NOW);
+        let got = messages(&cache, &f, Order::Biggest, 9);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].size > 300_000);
+    }
+
+    #[test]
+    fn kinds_come_from_the_type_or_the_name() {
+        assert_eq!(kind_of("image/png", "x"), "image");
+        assert_eq!(kind_of("application/octet-stream", "Report.PDF"), "pdf");
+        assert_eq!(kind_of("application/octet-stream", "a.docx"), "document");
+        assert_eq!(kind_of("application/vnd.ms-excel", ""), "spreadsheet");
+        assert_eq!(kind_of("application/x-zip-compressed", ""), "archive");
+        assert_eq!(kind_of("application/octet-stream", "mystery"), "other");
+    }
+
+    #[test]
+    fn ideas_count_what_each_picks_and_narrowing_applies_it() {
+        let old = NOW - 3 * 365 * DAY;
+        let (_d, _root, cache, _f) = accounts(&[(
+            "a/INBOX",
+            &[
+                ("S", raw("List-Id: <news.example>\n", "i1@x", old, &[])),
+                ("RS", raw("List-Id: <news.example>\n", "i2@x", old, &[])),
+                (
+                    "S",
+                    raw(
+                        "",
+                        "i3@x",
+                        NOW - DAY,
+                        &[("application/pdf", "big.pdf", 6_000_000)],
+                    ),
+                ),
+            ],
+        )]);
+        let b = breakdown(&cache, &Filter::default(), Slice::Ideas, NOW, 9);
+        let by: std::collections::HashMap<&str, u64> = b
+            .rows
+            .iter()
+            .map(|r| (r.key.as_str(), r.messages))
+            .collect();
+        // only the unanswered old list message; the answered one is left out
+        assert_eq!(by.get("bulk-unanswered"), Some(&1), "{by:?}");
+        assert_eq!(by.get("big-attachments"), Some(&1), "{by:?}");
+        assert_eq!(by.get("lists"), Some(&2), "{by:?}");
+        assert!(
+            !by.contains_key("bulk-unread"),
+            "an empty idea is left out: {by:?}"
+        );
+        // the biggest comes first
+        assert_eq!(b.rows[0].key, "big-attachments");
+        let f = narrow(&Filter::default(), Slice::Ideas, "bulk-unanswered", NOW);
+        assert_eq!(breakdown(&cache, &f, Slice::Folder, NOW, 9).messages, 1);
+    }
     #[test]
     fn a_rescan_sees_what_went_and_what_came() {
         let (dir, cache) = indexed();
@@ -1085,6 +1528,30 @@ mod timing {
         let t = std::time::Instant::now();
         let s = scanned(&dir);
         println!("scanned folders: {} in {:?}", s.len(), t.elapsed());
+        for kb in [128u64, 256, 512, 1024, 5120] {
+            let f = Filter {
+                attachments: Some(true),
+                larger: Some(kb * 1024),
+                ..Filter::default()
+            };
+            let b = breakdown(&dir, &f, Slice::Folder, now, 1);
+            println!(
+                "with attachments, at least {kb} KB: {} messages, {:.2} GB",
+                b.messages,
+                b.bytes as f64 / 1e9
+            );
+        }
+        let none = Filter {
+            attachments: Some(false),
+            larger: Some(1 << 20),
+            ..Filter::default()
+        };
+        let b = breakdown(&dir, &none, Slice::Folder, now, 1);
+        println!(
+            "no attachments flag, over 1 MB: {} messages, {:.2} GB",
+            b.messages,
+            b.bytes as f64 / 1e9
+        );
         if let Some(root) = std::env::var_os("RICAL_TIMING_ROOT") {
             let root = PathBuf::from(root);
             let t = std::time::Instant::now();
@@ -1125,6 +1592,62 @@ mod timing {
             v.sort_by_key(|(_, (_, b))| std::cmp::Reverse(*b));
             for (f, (n, b)) in v.iter().take(8) {
                 println!("  extra in {f}: {n} copies, {} MB", b >> 20);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod rebuild_timing {
+    use super::*;
+
+    /// Fill a new index from a real mailbox, look inside its big messages,
+    /// and total it up (reads the mail, changes none):
+    /// `RICAL_TIMING_ROOT=~/mail RICAL_TIMING_NEW=/tmp/idx cargo test -p rical-maildir --release rebuild_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_rebuild_timing() {
+        let (Some(root), Some(dir)) = (
+            std::env::var_os("RICAL_TIMING_ROOT"),
+            std::env::var_os("RICAL_TIMING_NEW"),
+        ) else {
+            return;
+        };
+        let (root, dir) = (PathBuf::from(root), PathBuf::from(dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folders = crate::store::folders(&root).unwrap();
+        let t = std::time::Instant::now();
+        scan(&dir, &folders, |_, _| true);
+        println!("scan: {} folders in {:?}", folders.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        println!("to look inside: {}", pending_analysis(&dir));
+        let mut last = 0;
+        analyse(&dir, |done, total| {
+            if done - last >= 300 || done == total {
+                println!("  analysed {done} of {total} after {:?}", t.elapsed());
+                last = done;
+            }
+            true
+        });
+        println!("analyse: {:?}", t.elapsed());
+        let now = chrono::Utc::now().timestamp();
+        for s in [Slice::List, Slice::Type, Slice::Ideas] {
+            let t = std::time::Instant::now();
+            let b = breakdown(&dir, &Filter::default(), s, now, 8);
+            println!(
+                "{} ({} messages, {:.1} GB) in {:?}",
+                s.name(),
+                b.messages,
+                b.bytes as f64 / 1e9,
+                t.elapsed()
+            );
+            for r in &b.rows {
+                println!(
+                    "   {:>10} {:>6}  {}",
+                    format!("{:.0} MB", r.bytes as f64 / 1e6),
+                    r.messages,
+                    r.label
+                );
             }
         }
     }

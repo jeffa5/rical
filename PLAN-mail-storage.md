@@ -78,4 +78,13 @@ the 200 biggest messages 20 ms. So the view can recompute on every click.
     Archive, [Gmail]/Important and the Sent folders).
   - Emptying the Trash is not part of this (irreversible); the summary does
     not yet show what is in Trash waiting to be emptied.
-- M4: not started.
+- M4: done. The index (version 5) also keeps each message's List-Id and whether it
+  was sent in bulk, and a `parts` table of attachments (kind, name, bytes) for
+  messages over 256 KB, filled by `storage::analyse` after the folder scan: those
+  1,789 messages are 3.9 GB of a 6 GB mailbox, looked inside in ~10 s release.
+  New slices Lists, Files (attachment kinds) and Ideas (six presets, each with its
+  total); new filters list, bulk, kind. Mailing lists turn out to be small by
+  bytes (the big mail is personal attachments), so Ideas and Files lead.
+  Side fixes: number keys 1-9/0 now select a slice (they were rejected as
+  arguments), `za` (`:fold`) parses, and a test now parses every bound line with
+  its arguments.

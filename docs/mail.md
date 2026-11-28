@@ -230,13 +230,24 @@ answers at once even for tens of thousands of messages, and it changes
 nothing. The first time, it counts every folder it has not read yet in the
 background (the corner says "12 of 638 folders counted"; `s` counts again).
 
-The mailbox is cut one way at a time: **Folders**, **Senders**, **Domains**,
-**Years**, **Age**, **Size**, **Attachments**, **State** (flagged, unread,
-answered, read). `Tab` or `1`–`8` change the cut, `j`/`k` move, and `Enter`
+The mailbox is cut one way at a time: **Folders**, **Senders**, **Domains**, **Lists**
+(the mailing list a message came through),
+**Years**, **Age**, **Size**, **Attached** (with or without), **Files** (what kind of
+things are attached), **State** (flagged, unread,
+answered, read). `Tab`, `1`–`9`, `0` or `i` change the cut, `j`/`k` move, and `Enter`
 narrows everything to the selected row (all of one sender, then cut that by
 year…). The words under the tabs say what is picked; `Backspace` widens by one
 step and `H` goes back to everything. The right side lists the biggest
 messages of what is picked.
+
+**Files** and **Ideas** need a closer look: after counting the folders, the Storage tab
+looks inside the messages over 256 KB (a few seconds, once; about two thirds of a
+typical mailbox's space is in those) for the size and kind of each attachment: images,
+PDFs, documents, archives… **Ideas** lists ready-made ways of picking what is probably
+not needed, each with how much it would pick: bulk mail (a list, an unsubscribe link,
+or sent by a machine) over a year old that you never answered, big attachments, big
+old messages, and so on. `Enter` on one narrows to it, like any row; nothing is
+chosen for you.
 
 Commands: `:slice sender|domain|year|age|size|…`, `:row`, `:narrow`,
 `:widen [all]`, `:scan`, `:review`, `:cleanup`, `:duplicates`, `:undo`; `q` closes the tab.

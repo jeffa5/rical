@@ -65,10 +65,12 @@ pub static SPECS: &[Spec] = &[
     spec("outbox", "Show what is waiting to be sent"),
     Spec {
         aliases: &["za"],
-        args: &[arg(
-            "how",
-            Kind::Choice(&["toggle", "close", "open", "close-all", "open-all"]),
-        )],
+        args: &[Arg {
+            name: "how",
+            kind: Kind::Choice(&["toggle", "close", "open", "close-all", "open-all"]),
+            optional: true,
+            rest: false,
+        }],
         ..spec(
             "fold",
             "Fold a conversation to its first message, or open it (toggle by default); acting on a folded one acts on all of it",
@@ -321,13 +323,16 @@ pub static SPECS: &[Spec] = &[
                 "size",
                 "attachments",
                 "state",
+                "list",
+                "type",
+                "ideas",
             ]),
             optional: true,
             rest: false,
         }],
         ..spec(
             "slice",
-            "Cut the messages another way (a number 1–8 also works)",
+            "Cut the messages another way (keys 1–9 and 0 pick one)",
         )
     },
     Spec {
@@ -536,6 +541,28 @@ mod tests {
                     assert!(
                         registry.resolve(name, ALL).is_ok(),
                         "binds.conf runs unknown command {name:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_bound_line_parses_with_its_arguments() {
+        let binds = Binds::parse(include_str!("binds.conf")).unwrap();
+        let registry = rical_ui::command::Registry { specs: SPECS };
+        for (section, keys) in &binds.sections {
+            let context = match section.as_str() {
+                "list" => LIST,
+                "write" => WRITE,
+                "storage" => STORAGE,
+                _ => ALL,
+            };
+            for action in keys.values().flatten() {
+                for line in &action.run {
+                    assert!(
+                        registry.parse(line, context).is_ok(),
+                        "[{section}] binds.conf runs “{line}”, which does not parse"
                     );
                 }
             }

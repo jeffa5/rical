@@ -298,6 +298,8 @@ mod tests {
             size: 0,
             attachments: false,
             preview: String::new(),
+            list_id: String::new(),
+            bulk: false,
         }
     }
 
@@ -375,6 +377,8 @@ mod order_tests {
             size,
             attachments: false,
             preview: String::new(),
+            list_id: String::new(),
+            bulk: false,
         }
     }
 

@@ -205,6 +205,10 @@ pub struct Summary {
     pub attachments: bool,
     /// The start of what it says, on one line, for the list.
     pub preview: String,
+    /// The mailing list it came through (its List-Id), else empty.
+    pub list_id: String,
+    /// Sent in bulk: a list, a newsletter with an unsubscribe, an automatic message.
+    pub bulk: bool,
 }
 
 impl Summary {
@@ -251,6 +255,36 @@ pub fn summarize(path: &Path, folder: &str, is_new: bool) -> Option<Summary> {
     Some(s)
 }
 
+/// The mailing list a message came through (its List-Id, lower case, without
+/// the angle brackets), and whether it was sent in bulk: through a list, with
+/// an unsubscribe link, or by a machine (Precedence, Auto-Submitted).
+fn list_and_bulk(root: &mail_parser::MessageRef) -> (String, bool) {
+    let mut list = String::new();
+    let mut bulk = false;
+    for h in root.headers() {
+        let name = h.raw_name();
+        let value = || String::from_utf8_lossy(h.raw_value()).trim().to_owned();
+        if name.eq_ignore_ascii_case("List-Id") {
+            let v = value();
+            list = v
+                .rsplit_once('<')
+                .and_then(|(_, r)| r.split_once('>'))
+                .map_or(v.clone(), |(id, _)| id.to_owned())
+                .trim()
+                .to_lowercase();
+            bulk = true;
+        } else if name.eq_ignore_ascii_case("List-Unsubscribe") {
+            bulk = true;
+        } else if name.eq_ignore_ascii_case("Precedence") {
+            let v = value().to_lowercase();
+            bulk |= matches!(v.as_str(), "bulk" | "list" | "junk");
+        } else if name.eq_ignore_ascii_case("Auto-Submitted") {
+            bulk |= !value().eq_ignore_ascii_case("no");
+        }
+    }
+    (list, bulk)
+}
+
 fn summarize_from(path: &Path, folder: &str, is_new: bool, bytes: u64) -> Option<Summary> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     let (_, mut flags) = split_name(&name);
@@ -280,6 +314,7 @@ fn summarize_from(path: &Path, folder: &str, is_new: bool, bytes: u64) -> Option
     let attachments = root
         .content_type()
         .is_some_and(|c| c.ctype().eq_ignore_ascii_case("multipart") && matches!(c.subtype(), Some(s) if s.eq_ignore_ascii_case("mixed") || s.eq_ignore_ascii_case("report")));
+    let list = list_and_bulk(&root);
     Some(Summary {
         path: path.to_owned(),
         folder: folder.to_owned(),
@@ -309,6 +344,8 @@ fn summarize_from(path: &Path, folder: &str, is_new: bool, bytes: u64) -> Option
         size,
         attachments,
         preview: preview_of(&root),
+        list_id: list.0,
+        bulk: list.1,
     })
 }
 

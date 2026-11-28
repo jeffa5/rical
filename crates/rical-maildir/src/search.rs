@@ -353,6 +353,8 @@ mod tests {
             size: 0,
             attachments: false,
             preview: String::new(),
+            list_id: String::new(),
+            bulk: false,
         }
     }
 

@@ -108,6 +108,19 @@ fn chips(f: &Filter, root: &std::path::Path) -> Vec<String> {
     if f.duplicates {
         out.push("also somewhere else".to_owned());
     }
+    if let Some(l) = &f.list {
+        out.push(if l.is_empty() {
+            "not from a list".to_owned()
+        } else {
+            format!("list {l}")
+        });
+    }
+    if let Some(b) = f.bulk {
+        out.push((if b { "bulk mail" } else { "not bulk mail" }).to_owned());
+    }
+    if let Some(k) = &f.kind {
+        out.push(format!("with {}", storage::kind_label(k).to_lowercase()));
+    }
     out
 }
 
@@ -132,7 +145,7 @@ pub struct Storage {
     biggest_title: gtk::Label,
     status: gtk::Label,
     /// How far a scan has got (folders done), and of how many; 0 of 0 when none runs.
-    progress: Arc<(AtomicUsize, AtomicUsize)>,
+    progress: Arc<(AtomicUsize, AtomicUsize, AtomicUsize)>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     pub history: RefCell<Vec<String>>,
     pending_keys: RefCell<Vec<rical_ui::binds::Key>>,
@@ -188,9 +201,12 @@ impl Storage {
         top.append(&scanning);
         root.append(&top);
 
-        let bar = gtk::Box::builder()
-            .spacing(0)
-            .css_classes(["linked"])
+        let bar = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .max_children_per_line(11)
+            .column_spacing(4)
+            .row_spacing(4)
+            .homogeneous(false)
             .halign(gtk::Align::Start)
             .build();
         let mut slice_buttons: Vec<(Slice, gtk::ToggleButton)> = Vec::new();
@@ -203,19 +219,23 @@ impl Storage {
                     Slice::Year => "Years",
                     Slice::Age => "Age",
                     Slice::Size => "Size",
-                    Slice::Attachments => "Attachments",
+                    Slice::Attachments => "Attached",
+                    Slice::List => "Lists",
+                    Slice::Type => "Files",
+                    Slice::Ideas => "Ideas",
                     Slice::State => "State",
                 })
                 .focus_on_click(false)
                 .build();
-            if let Some((_, first)) = slice_buttons.first() {
-                b.set_group(Some(first));
+            bar.insert(&b, -1);
+            if let Some(child) = b.parent() {
+                child.set_focusable(false);
             }
-            bar.append(&b);
             slice_buttons.push((s, b));
         }
         root.append(&bar);
 
+        bar.set_can_focus(false);
         let chips = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .max_children_per_line(12)
@@ -308,7 +328,11 @@ impl Storage {
             biggest,
             biggest_title,
             status,
-            progress: Arc::new((AtomicUsize::new(0), AtomicUsize::new(0))),
+            progress: Arc::new((
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            )),
             stop: Arc::default(),
             history: RefCell::default(),
             pending_keys: RefCell::default(),
@@ -320,12 +344,18 @@ impl Storage {
             let weak = Rc::downgrade(&s);
             let slice = *slice;
             b.connect_toggled(move |b| {
-                if let Some(s) = weak.upgrade()
-                    && b.is_active()
-                    && !s.quiet.get()
-                {
+                let Some(s) = weak.upgrade() else { return };
+                if s.quiet.get() {
+                    return;
+                }
+                if b.is_active() {
                     s.slice.set(slice);
                     s.refresh();
+                } else {
+                    // the one in front stays pressed
+                    s.quiet.set(true);
+                    b.set_active(true);
+                    s.quiet.set(false);
                 }
             });
         }
@@ -386,12 +416,27 @@ impl Storage {
         let folders = self.state.borrow().folders.clone();
         self.progress.0.store(0, Ordering::Relaxed);
         self.progress.1.store(folders.len(), Ordering::Relaxed);
+        self.progress.2.store(0, Ordering::Relaxed);
         self.stop.store(false, Ordering::Relaxed);
         let (progress, stop) = (self.progress.clone(), self.stop.clone());
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let job = gio::spawn_blocking(move || {
                 storage::scan(&dir, &folders, |done, total| {
+                    progress.0.store(done, Ordering::Relaxed);
+                    progress.1.store(total, Ordering::Relaxed);
+                    !stop.load(Ordering::Relaxed)
+                });
+                // then inside the big messages, for what is attached
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                progress.2.store(1, Ordering::Relaxed);
+                progress.0.store(0, Ordering::Relaxed);
+                progress
+                    .1
+                    .store(storage::pending_analysis(&dir).max(1), Ordering::Relaxed);
+                storage::analyse(&dir, |done, total| {
                     progress.0.store(done, Ordering::Relaxed);
                     progress.1.store(total, Ordering::Relaxed);
                     !stop.load(Ordering::Relaxed)
@@ -426,7 +471,11 @@ impl Storage {
             self.progress.1.load(Ordering::Relaxed),
         );
         self.scanning.set_label(&if total > 0 {
-            format!("Counting folders… {done} of {total}")
+            if self.progress.2.load(Ordering::Relaxed) == 1 {
+                format!("Looking inside big messages… {done} of {total}")
+            } else {
+                format!("Counting folders… {done} of {total}")
+            }
         } else {
             let n = self.state.borrow().folders.len();
             format!("{} of {n} folders counted", n - self.unscanned())
@@ -492,15 +541,23 @@ impl Storage {
                 &label,
                 r.bytes,
                 r.messages,
+                if slice == Slice::Type {
+                    "attachment"
+                } else {
+                    "message"
+                },
                 r.bytes as f64 / max as f64,
                 b.bytes,
             ));
         }
-        self.more.set_visible(b.more > 0);
-        self.more.set_label(&format!(
-            "and {} more, smaller than these",
-            count_text(b.more as u64)
-        ));
+        let nothing_yet = slice == Slice::Type && b.rows.is_empty();
+        self.more.set_visible(b.more > 0 || nothing_yet);
+        self.more.set_label(&if nothing_yet {
+            "Nothing looked inside yet: s looks inside the big messages for what is attached"
+                .to_owned()
+        } else {
+            format!("and {} more, smaller than these", count_text(b.more as u64))
+        });
         if let Some(row) = self
             .list
             .row_at_index(selected.min(b.rows.len().saturating_sub(1) as i32))
@@ -524,9 +581,9 @@ impl Storage {
         }
 
         let hint = if self.before.borrow().is_empty() {
-            "j k move · Enter narrows to the row · Tab or 1–8 changes how it is cut"
+            "j k move · Enter narrows to the row · Tab, 1–9, 0 or i changes how it is cut"
         } else {
-            "j k move · Enter narrows · Backspace widens · Tab or 1–8 changes how it is cut"
+            "j k move · Enter narrows · Backspace widens · Tab, 1–9, 0 or i changes how it is cut"
         };
         self.status.set_label(hint);
     }
@@ -1252,7 +1309,14 @@ impl palette::Host for Storage {
     }
 }
 
-fn row_widget(label: &str, bytes: u64, messages: u64, share: f64, total: u64) -> gtk::Widget {
+fn row_widget(
+    label: &str,
+    bytes: u64,
+    messages: u64,
+    noun: &str,
+    share: f64,
+    total: u64,
+) -> gtk::Widget {
     let name = gtk::Label::builder()
         .label(label)
         .xalign(0.0)
@@ -1272,7 +1336,7 @@ fn row_widget(label: &str, bytes: u64, messages: u64, share: f64, total: u64) ->
     };
     let detail = gtk::Label::builder()
         .label(format!(
-            "{} message{} · {of}",
+            "{} {noun}{} · {of}",
             count_text(messages),
             if messages == 1 { "" } else { "s" }
         ))

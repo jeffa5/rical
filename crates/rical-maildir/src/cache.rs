@@ -31,6 +31,12 @@ pub struct Headers {
     pub attachments: bool,
     #[serde(default)]
     pub preview: String,
+    /// The mailing list it came through (its List-Id), else empty.
+    #[serde(default)]
+    pub list_id: String,
+    /// Sent in bulk: a list, a newsletter with an unsubscribe, an automatic message.
+    #[serde(default)]
+    pub bulk: bool,
 }
 
 impl Headers {
@@ -47,6 +53,8 @@ impl Headers {
             references: s.references.clone(),
             attachments: s.attachments,
             preview: s.preview.clone(),
+            list_id: s.list_id.clone(),
+            bulk: s.bulk,
         }
     }
 
@@ -73,12 +81,14 @@ impl Headers {
             size: self.size,
             attachments: self.attachments,
             preview: self.preview,
+            list_id: self.list_id,
+            bulk: self.bulk,
         }
     }
 }
 
 /// Changed whenever what is kept changes: the index is filled again.
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 const TABLES: &str = "
     CREATE TABLE messages (
@@ -101,9 +111,22 @@ const TABLES: &str = "
         refs TEXT NOT NULL,
         attachments INTEGER NOT NULL,
         preview TEXT NOT NULL,
+        list_id TEXT NOT NULL,
+        bulk INTEGER NOT NULL,
         PRIMARY KEY (folder, name)
     ) WITHOUT ROWID;
     -- the folders listed into it, so an empty one is known from one not yet
+    -- what the big messages hold: one row per attachment, from looking inside
+    CREATE TABLE parts (
+        pfolder BLOB NOT NULL,
+        pname TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        pbytes INTEGER NOT NULL
+    );
+    CREATE INDEX parts_of ON parts (pfolder, pname);
+    -- the messages looked inside (some have no attachments)
+    CREATE TABLE analysed (afolder BLOB NOT NULL, aname TEXT NOT NULL, PRIMARY KEY (afolder, aname)) WITHOUT ROWID;
     CREATE TABLE folders (folder BLOB PRIMARY KEY) WITHOUT ROWID;
     -- each folder's (unread, total) as last counted from its files, so
     -- the list of folders shows counts at once, before counting again
@@ -351,7 +374,7 @@ fn read(
     let conn = index.conn();
     let mut st = conn.prepare_cached(
         "SELECT name, sub, file, size, date, from_name, from_address, recipients, subject,
-                message_id, in_reply_to, refs, attachments, preview
+                message_id, in_reply_to, refs, attachments, preview, list_id, bulk
          FROM messages WHERE folder = ?1",
     )?;
     let rows = st.query_map([folder], |r| {
@@ -372,6 +395,8 @@ fn read(
                     references: unlines(r.get(11)?),
                     attachments: r.get(12)?,
                     preview: r.get(13)?,
+                    list_id: r.get(14)?,
+                    bulk: r.get(15)?,
                 },
             },
         ))
@@ -397,8 +422,8 @@ fn write(
         let mut put = tx.prepare_cached(
             "INSERT OR REPLACE INTO messages (folder, name, sub, file, unread, size, date,
                 from_name, from_address, recipients, subject, message_id, in_reply_to, refs,
-                attachments, preview)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                attachments, preview, list_id, bulk)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         )?;
         for name in changed {
             let Some(e) = entries.get(name) else { continue };
@@ -420,7 +445,9 @@ fn write(
                 lines(&h.in_reply_to),
                 lines(&h.references),
                 h.attachments,
-                h.preview
+                h.preview,
+                h.list_id,
+                h.bulk
             ])?;
         }
         tx.prepare_cached("INSERT OR IGNORE INTO folders (folder) VALUES (?1)")?
