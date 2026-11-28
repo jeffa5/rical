@@ -16,7 +16,7 @@ use std::{
 use adw::prelude::*;
 use chrono::{Local, TimeZone as _};
 use gtk::{gdk, gio, glib};
-use rical_maildir::storage::{self, Breakdown, Filter, Found, Order, Slice};
+use rical_maildir::storage::{self, Breakdown, Extra, Filter, Found, Order, Slice};
 use rical_ui::{binds::Lookup, keys::key_of, palette};
 
 use crate::{
@@ -630,6 +630,27 @@ impl Storage {
             "row" => self.move_row(p.arg(0).unwrap_or("next")),
             "narrow" => self.narrow(),
             "widen" => self.widen(p.arg(0) == Some("all")),
+            "duplicates" => {
+                let now = self.filter.borrow().clone();
+                let next = Filter {
+                    duplicates: !now.duplicates,
+                    ..now.clone()
+                };
+                if now.duplicates {
+                    self.before.borrow_mut().pop();
+                } else {
+                    self.before.borrow_mut().push(now);
+                }
+                *self.filter.borrow_mut() = next;
+                self.refresh();
+            }
+            "review" => self.review(),
+            "cleanup" => self.cleanup()?,
+            "undo" => {
+                self.main.execute("undo")?;
+                self.scan();
+                self.refresh();
+            }
             "scan" => {
                 if self.progress.1.load(Ordering::Relaxed) > 0 {
                     return Err("already counting".into());
@@ -648,6 +669,355 @@ impl Storage {
             other => return Err(format!("“{other}” is for the list of mail")),
         }
         Ok(())
+    }
+
+    /// Folders a clean-up never touches: Drafts and the Trash.
+    fn untouchable(&self) -> Vec<std::path::PathBuf> {
+        use rical_maildir::store::Role;
+        self.state
+            .borrow()
+            .folders
+            .iter()
+            .filter(|f| matches!(f.role, Role::Drafts | Role::Trash))
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// Which account each folder is in (a key; the same for all when there
+    /// is one), by the app's own idea of accounts.
+    fn account_map(&self) -> std::collections::HashMap<std::path::PathBuf, String> {
+        let s = self.state.borrow();
+        let accounts = s.accounts_raw();
+        s.folders
+            .iter()
+            .map(|f| {
+                (
+                    f.path.clone(),
+                    crate::state::account_in(&accounts, &f.name).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// The accounts whose folders mirror each other as Gmail's do: the one
+    /// with an All Mail has every message there, and the rest are labels.
+    fn label_accounts(
+        &self,
+        of: &std::collections::HashMap<std::path::PathBuf, String>,
+    ) -> std::collections::HashSet<String> {
+        self.state
+            .borrow()
+            .folders
+            .iter()
+            .filter(|f| {
+                f.path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().to_lowercase().contains("all mail"))
+            })
+            .filter_map(|f| of.get(&f.path).cloned())
+            .collect()
+    }
+
+    /// The messages the filter picks (the extra copies if it is about
+    /// duplicates), found off the main thread.
+    fn find(self: &Rc<Self>, order: Order, then: impl FnOnce(&Rc<Storage>, Vec<Item>) + 'static) {
+        let Some(dir) = self.cache_dir() else { return };
+        let (accounts, filter, never) = (
+            self.account_map(),
+            self.filter.borrow().clone(),
+            self.untouchable(),
+        );
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let items = gio::spawn_blocking(move || {
+                let item = |m: Found, keeper: Option<std::path::PathBuf>| Item {
+                    path: m.path,
+                    size: m.size,
+                    flagged: m.flagged,
+                    unread: m.unread,
+                    keeper,
+                };
+                if filter.duplicates {
+                    let f = Filter {
+                        exclude: never,
+                        ..filter
+                    };
+                    let acct = |p: &std::path::Path| accounts.get(p).cloned().unwrap_or_default();
+                    let mut all: Vec<Extra> = storage::extras(&dir, &acct, &f);
+                    if order == Order::Biggest {
+                        all.sort_by_key(|e| std::cmp::Reverse(e.copy.size));
+                    }
+                    all.into_iter()
+                        .map(|e| item(e.copy, Some(e.keeper)))
+                        .collect()
+                } else {
+                    let f = Filter {
+                        exclude: never,
+                        ..filter
+                    };
+                    storage::messages(&dir, &f, order, usize::MAX >> 1)
+                        .into_iter()
+                        .map(|m| item(m, None))
+                        .collect()
+                }
+            })
+            .await
+            .unwrap_or_default();
+            if let Some(s) = weak.upgrade() {
+                then(&s, items);
+            }
+        });
+    }
+
+    /// Words for what is picked, for a title.
+    fn picked_words(&self) -> String {
+        let words = chips(&self.filter.borrow(), &self.mail_root());
+        if words.is_empty() {
+            "everything".to_owned()
+        } else {
+            words.join(", ")
+        }
+    }
+
+    /// The picked messages as a list in the mail tab, biggest first: to read,
+    /// and to act on one by one, or pick some and delete.
+    fn review(self: &Rc<Self>) {
+        const MOST: usize = 3000;
+        self.find(Order::Biggest, |s, items| {
+            if items.is_empty() {
+                s.toast("Nothing is picked");
+                return;
+            }
+            let n = items.len();
+            let paths: Vec<_> = items.into_iter().take(MOST).map(|i| i.path).collect();
+            let label = format!("storage: {}", s.picked_words());
+            match s.main.show_found(&paths, &label) {
+                Ok(()) if n > MOST => s.toast(&format!("The biggest {MOST} of {n}. Esc goes back")),
+                Ok(()) => {}
+                Err(e) => s.toast(&e),
+            }
+        });
+    }
+
+    /// Ask, then move what is picked to the Trash (or remove the extra
+    /// copies of Gmail-style accounts), as one undo step.
+    fn cleanup(self: &Rc<Self>) -> Result<(), String> {
+        let filter = self.filter.borrow().clone();
+        if filter.is_empty() {
+            return Err(
+                "that is everything: narrow it first (Enter on a sender, a year, a folder…)".into(),
+            );
+        }
+        self.find(Order::Oldest, move |s, items| {
+            s.confirm_cleanup(filter, items)
+        });
+        Ok(())
+    }
+
+    fn confirm_cleanup(self: &Rc<Self>, filter: Filter, items: Vec<Item>) {
+        if items.is_empty() {
+            self.toast("Nothing is picked");
+            return;
+        }
+        let items = Rc::new(items);
+        let accounts = Rc::new(self.account_map());
+        let labels = Rc::new(self.label_accounts(&accounts));
+        let gmail = {
+            let (labels, accounts) = (labels.clone(), accounts.clone());
+            move |i: &Item| {
+                i.path
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .and_then(|f| accounts.get(f))
+                    .is_some_and(|a| labels.contains(a))
+            }
+        };
+
+        // what a person picked on purpose is not "protected" from them
+        let can_flag = filter.flagged.is_none();
+        let can_unread = filter.unread.is_none();
+        let keep_flagged = gtk::CheckButton::builder()
+            .label("Keep flagged messages")
+            .active(true)
+            .visible(can_flag)
+            .build();
+        let keep_unread = gtk::CheckButton::builder()
+            .label("Keep unread messages")
+            .active(true)
+            .visible(can_unread)
+            .build();
+        let extra = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .build();
+        extra.append(&keep_flagged);
+        extra.append(&keep_unread);
+
+        let dialog = adw::AlertDialog::builder().extra_child(&extra).build();
+        dialog.add_responses(&[
+            ("cancel", "_Cancel"),
+            ("review", "_Review First"),
+            ("go", "_Clean Up"),
+        ]);
+        dialog.set_response_appearance("go", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+
+        let update = {
+            let (dialog, items, keep_flagged, keep_unread) = (
+                dialog.clone(),
+                items.clone(),
+                keep_flagged.clone(),
+                keep_unread.clone(),
+            );
+            let gmail = gmail.clone();
+            let duplicates = filter.duplicates;
+            Rc::new(move || {
+                let t = tally(
+                    &items,
+                    keep_flagged.is_active(),
+                    keep_unread.is_active(),
+                    &gmail,
+                );
+                let n = t.to_trash + t.to_remove;
+                dialog.set_heading(Some(&if duplicates && t.to_remove > 0 && t.to_trash > 0 {
+                    format!("Clean up {n} extra copies?")
+                } else if duplicates && t.to_remove > 0 {
+                    format!("Remove {n} extra copies?")
+                } else if duplicates {
+                    format!("Move {n} extra copies to the Trash?")
+                } else {
+                    format!("Move {n} messages to the Trash?")
+                }));
+                let mut body = format!("{} in all.", size_text(t.bytes));
+                if duplicates {
+                    body += "\n\nOf each message that is in several places one copy stays: \nAll Mail, else the inbox, else an archive.";
+                }
+                if t.to_trash > 0 {
+                    body += &format!(
+                        "\n\n{} go to the Trash of their account, where you can get them back. \
+                         The space is freed when the Trash is emptied.",
+                        t.to_trash
+                    );
+                }
+                if t.to_remove > 0 {
+                    body += &format!(
+                        "\n\n{} are labels of messages that stay in All Mail, so only that copy goes. \
+                         (Moving it to the Trash would trash the message itself.)",
+                        t.to_remove
+                    );
+                }
+                let kept = t.kept_flagged + t.kept_unread;
+                if kept > 0 {
+                    body += &format!("\n\n{kept} flagged or unread are left alone.");
+                }
+                body += "\n\nDrafts and the Trash are never touched, and u undoes this.";
+                dialog.set_body(&body);
+                dialog.set_response_enabled("go", n > 0);
+            })
+        };
+        update();
+        for c in [&keep_flagged, &keep_unread] {
+            let update = update.clone();
+            c.connect_toggled(move |_| update());
+        }
+
+        let weak = Rc::downgrade(self);
+        let (flag, unread) = (keep_flagged, keep_unread);
+        dialog.connect_response(None, move |_, r| {
+            let Some(s) = weak.upgrade() else { return };
+            let (kf, ku) = (
+                flag.is_active() && can_flag,
+                unread.is_active() && can_unread,
+            );
+            match r {
+                "review" => {
+                    let paths: Vec<_> = chosen(&items, kf, ku).map(|i| i.path.clone()).collect();
+                    let label = format!("storage: {}", s.picked_words());
+                    if let Err(e) = s.main.show_found(&paths, &label) {
+                        s.toast(&e);
+                    }
+                }
+                "go" => {
+                    let work: Vec<_> = chosen(&items, kf, ku).cloned().collect();
+                    s.carry(work, &gmail);
+                }
+                _ => {}
+            }
+        });
+        dialog.present(Some(&self.main.window));
+    }
+
+    /// Do a clean-up off the main thread, then tell the window.
+    fn carry(self: &Rc<Self>, items: Vec<Item>, gmail: &impl Fn(&Item) -> bool) {
+        // each to the Trash of its own account, found once per folder
+        let mut dest: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf> =
+            Default::default();
+        let work: Vec<(Item, How)> = items
+            .into_iter()
+            .map(|i| {
+                let how = if i.keeper.is_some() && gmail(&i) {
+                    How::Remove
+                } else {
+                    let from = i
+                        .path
+                        .parent()
+                        .and_then(std::path::Path::parent)
+                        .map(std::path::Path::to_owned)
+                        .unwrap_or_default();
+                    How::Trash(
+                        dest.entry(from)
+                            .or_insert_with(|| {
+                                self.state
+                                    .borrow()
+                                    .folder_for(&i.path, rical_maildir::store::Role::Trash)
+                            })
+                            .clone(),
+                    )
+                };
+                (i, how)
+            })
+            .collect();
+        self.main.quiet();
+        let weak = Rc::downgrade(self);
+        self.status
+            .set_label(&format!("Cleaning up {} messages…", work.len()));
+        glib::spawn_future_local(async move {
+            let done = gio::spawn_blocking(move || carry_out(work)).await;
+            let Some(s) = weak.upgrade() else { return };
+            let Ok(d) = done else {
+                s.toast("The clean-up stopped unexpectedly");
+                return;
+            };
+            let mut said = Vec::new();
+            if d.trashed > 0 {
+                said.push(format!("{} to the Trash", d.trashed));
+            }
+            if d.removed > 0 {
+                said.push(format!("{} extra copies removed", d.removed));
+            }
+            let mut text = if said.is_empty() {
+                "Nothing was changed".to_owned()
+            } else {
+                format!("{} ({}). u to undo", said.join(", "), size_text(d.bytes))
+            };
+            if d.missing > 0 {
+                text += &format!("; {} were already gone", d.missing);
+            }
+            if let Some(first) = d.failed.first() {
+                log::warn!("clean-up: {first}");
+                text += &format!("; {} could not be done: {first}", d.failed.len());
+            }
+            if d.undo.is_empty() {
+                s.toast(&text);
+            } else {
+                s.main
+                    .bulk_done(crate::state::Undo::Batch(d.undo), &d.gone, &text);
+            }
+            // what the index knows is out of date: count again what moved
+            s.scan();
+            s.refresh();
+        });
     }
 
     fn close_tab(&self) {
@@ -704,6 +1074,153 @@ impl Storage {
             }
         }
     }
+}
+
+/// One message a clean-up would act on.
+#[derive(Debug, Clone)]
+struct Item {
+    path: std::path::PathBuf,
+    size: u64,
+    flagged: bool,
+    unread: bool,
+    /// For an extra copy: the copy of the same message that stays.
+    keeper: Option<std::path::PathBuf>,
+}
+
+/// What a clean-up comes to with the protections as they are set.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Tally {
+    to_trash: usize,
+    to_remove: usize,
+    bytes: u64,
+    kept_flagged: usize,
+    kept_unread: usize,
+}
+
+/// Which items to act on: all, less the flagged and the unread if those are kept.
+fn chosen(items: &[Item], keep_flagged: bool, keep_unread: bool) -> impl Iterator<Item = &Item> {
+    items
+        .iter()
+        .filter(move |i| !(keep_flagged && i.flagged) && !(keep_unread && i.unread))
+}
+
+fn tally(
+    items: &[Item],
+    keep_flagged: bool,
+    keep_unread: bool,
+    gmail: &dyn Fn(&Item) -> bool,
+) -> Tally {
+    let mut t = Tally::default();
+    for i in items {
+        if keep_flagged && i.flagged {
+            t.kept_flagged += 1;
+        } else if keep_unread && i.unread {
+            t.kept_unread += 1;
+        } else {
+            t.bytes += i.size;
+            if i.keeper.is_some() && gmail(i) {
+                t.to_remove += 1;
+            } else {
+                t.to_trash += 1;
+            }
+        }
+    }
+    t
+}
+
+/// What was done: the undo steps, the messages that went from where they
+/// were, and what could not be.
+#[derive(Default)]
+struct Done {
+    undo: Vec<crate::state::Undo>,
+    gone: Vec<std::path::PathBuf>,
+    trashed: usize,
+    removed: usize,
+    bytes: u64,
+    missing: usize,
+    failed: Vec<String>,
+}
+
+enum How {
+    /// Into the Trash folder of its account.
+    Trash(std::path::PathBuf),
+    /// Gone, as the copy that stays has the same message.
+    Remove,
+}
+
+/// Do it: move or remove each message. A message another client moved
+/// since is found again by its name; one that is gone is counted, and a
+/// copy is only removed while the copy that stays is still there, the same size.
+fn carry_out(work: Vec<(Item, How)>) -> Done {
+    use crate::state::Undo;
+    use rical_maildir::store;
+    let mut d = Done::default();
+    for (item, how) in work {
+        let path = if item.path.exists() {
+            item.path.clone()
+        } else if let Some(p) = store::relocate(&item.path) {
+            p
+        } else {
+            d.missing += 1;
+            continue;
+        };
+        let Some(folder) = path
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_owned)
+        else {
+            d.failed
+                .push(format!("{}: not in a folder", path.display()));
+            continue;
+        };
+        match how {
+            How::Trash(dest) => match store::move_to(&path, &dest) {
+                Ok(now) => {
+                    d.undo.push(Undo::Moved {
+                        now,
+                        back_to: folder,
+                    });
+                    d.trashed += 1;
+                }
+                Err(e) => {
+                    d.failed.push(format!("{e:#}"));
+                    continue;
+                }
+            },
+            How::Remove => {
+                let keeper = item.keeper.clone().unwrap_or_default();
+                let same = std::fs::metadata(&keeper)
+                    .ok()
+                    .zip(std::fs::metadata(&path).ok())
+                    .is_some_and(|(a, b)| a.len() == b.len());
+                if !same {
+                    d.failed.push(format!(
+                        "{}: the copy that stays is not there",
+                        path.display()
+                    ));
+                    continue;
+                }
+                let flags = store::flags_of(&path);
+                match store::remove(&path) {
+                    Ok(()) => {
+                        d.undo.push(Undo::Removed {
+                            keeper,
+                            folder,
+                            flags,
+                        });
+                        d.removed += 1;
+                    }
+                    Err(e) => {
+                        d.failed.push(format!("{e:#}"));
+                        continue;
+                    }
+                }
+            }
+        }
+        d.bytes += item.size;
+        d.gone.push(item.path);
+    }
+    d
 }
 
 impl palette::Host for Storage {
@@ -836,6 +1353,124 @@ fn message_widget(m: &Found) -> gtk::Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn msg(dir: &std::path::Path, flags: &str, text: &str) -> std::path::PathBuf {
+        for s in ["cur", "new", "tmp"] {
+            std::fs::create_dir_all(dir.join(s)).unwrap();
+        }
+        let p = dir
+            .join("cur")
+            .join(format!("{}:2,{flags}", rical_maildir::store::unique_name()));
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn item(
+        path: &std::path::Path,
+        keeper: Option<&std::path::Path>,
+        flagged: bool,
+        unread: bool,
+    ) -> Item {
+        Item {
+            size: std::fs::metadata(path).map_or(0, |m| m.len()),
+            path: path.to_owned(),
+            flagged,
+            unread,
+            keeper: keeper.map(std::path::Path::to_owned),
+        }
+    }
+
+    #[test]
+    fn protections_leave_flagged_and_unread_alone_and_the_tally_says_how_many() {
+        let d = tempfile::tempdir().unwrap();
+        let p = msg(&d.path().join("a/INBOX"), "S", "x");
+        let k = msg(&d.path().join("a/All Mail"), "S", "x");
+        let items = vec![
+            item(&p, None, false, false),
+            item(&p, None, true, false),
+            item(&p, None, false, true),
+            item(&p, Some(&k), false, false),
+        ];
+        let gmail = |i: &Item| i.keeper.is_some();
+        let t = tally(&items, true, true, &gmail);
+        assert_eq!(
+            (t.to_trash, t.to_remove, t.kept_flagged, t.kept_unread),
+            (1, 1, 1, 1)
+        );
+        let t = tally(&items, false, false, &gmail);
+        assert_eq!(
+            (t.to_trash, t.to_remove, t.kept_flagged, t.kept_unread),
+            (3, 1, 0, 0)
+        );
+        assert_eq!(chosen(&items, true, true).count(), 2);
+    }
+
+    #[test]
+    fn a_clean_up_trashes_or_removes_and_one_undo_puts_it_all_back() {
+        let d = tempfile::tempdir().unwrap();
+        let inbox = d.path().join("a/INBOX");
+        let all = d.path().join("a/[Gmail]/All Mail");
+        let trash = d.path().join("a/Trash");
+        let (big, label, keeper) = (
+            msg(&inbox, "S", "a message to throw away"),
+            msg(&inbox, "FS", "the same everywhere"),
+            msg(&all, "S", "the same everywhere"),
+        );
+        let work = vec![
+            (item(&big, None, false, false), How::Trash(trash.clone())),
+            (item(&label, Some(&keeper), true, false), How::Remove),
+        ];
+        let done = carry_out(work);
+        assert_eq!(
+            (done.trashed, done.removed, done.missing, done.failed.len()),
+            (1, 1, 0, 0)
+        );
+        assert!(!big.exists() && !label.exists() && keeper.exists());
+        assert_eq!(std::fs::read_dir(trash.join("cur")).unwrap().count(), 1);
+        assert_eq!(done.gone, [big, label.clone()]);
+
+        // undo: the trashed one moves back, the removed one is copied from the keeper, flags and all
+        let mut back = Vec::new();
+        crate::window::Window::undo_step(crate::state::Undo::Batch(done.undo), &mut back).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(std::fs::read_dir(trash.join("cur")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(inbox.join("cur")).unwrap().count(), 2);
+        let restored = back
+            .iter()
+            .find(|p| std::fs::read_to_string(p).unwrap() == "the same everywhere")
+            .unwrap();
+        assert!(rical_maildir::store::flags_of(restored).flagged);
+    }
+
+    #[test]
+    fn a_copy_is_only_removed_while_the_one_that_stays_is_there() {
+        let d = tempfile::tempdir().unwrap();
+        let copy = msg(&d.path().join("a/INBOX"), "S", "same");
+        let keeper = msg(&d.path().join("a/All Mail"), "S", "same");
+        let other = msg(&d.path().join("a/Other"), "S", "different length");
+        // the keeper is gone, or is not the same size: nothing is removed
+        std::fs::remove_file(&keeper).unwrap();
+        let done = carry_out(vec![(
+            item(&copy, Some(&keeper), false, false),
+            How::Remove,
+        )]);
+        assert_eq!((done.removed, done.failed.len()), (0, 1));
+        assert!(copy.exists());
+        let done = carry_out(vec![(item(&copy, Some(&other), false, false), How::Remove)]);
+        assert_eq!(done.removed, 0);
+        assert!(copy.exists());
+        // a message already gone is counted, not an error
+        std::fs::remove_file(&other).unwrap();
+        let ghost = Item {
+            path: d.path().join("a/Other/cur/gone:2,S"),
+            size: 5,
+            flagged: false,
+            unread: false,
+            keeper: None,
+        };
+        let done = carry_out(vec![(ghost, How::Trash(d.path().join("a/Trash")))]);
+        assert_eq!((done.missing, done.trashed, done.failed.len()), (1, 0, 0));
+    }
 
     #[test]
     fn sizes_and_counts_read_like_people_write_them() {

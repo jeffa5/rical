@@ -239,7 +239,28 @@ step and `H` goes back to everything. The right side lists the biggest
 messages of what is picked.
 
 Commands: `:slice sender|domain|year|age|size|…`, `:row`, `:narrow`,
-`:widen [all]`, `:scan`; `q` closes the tab.
+`:widen [all]`, `:scan`, `:review`, `:cleanup`, `:duplicates`, `:undo`; `q` closes the tab.
+
+**Clearing out.** Once the right messages are picked (a sender, a year, a
+size, a folder…):
+
+- `r` (`:review`) shows them as an ordinary list in the mail tab, biggest
+  first, to read and to act on one by one. Esc comes back.
+- `d` (`:cleanup`) moves them to the Trash of their account after asking. It
+  says how many and how big, and can leave flagged and unread messages alone
+  (on by default). It refuses to run on the whole mailbox, never touches
+  Drafts or the Trash, is one undo step (`u`, here or in the mail tab), and
+  never deletes for good: the space comes back when you empty the Trash.
+- `D` (`:duplicates`) picks messages that are in more than one place of the
+  same account (the same Message-ID and size). One copy of each stays: the one
+  in All Mail, else the inbox, else an archive; a flagged copy before an
+  unflagged one. Cleaning up then takes only the extra copies. In an account
+  with an All Mail (Gmail), the other folders are labels, and moving a label
+  copy to the Trash would trash the message itself, so the extra copy is
+  removed instead; the message stays in All Mail, and `u` copies it back.
+
+Nothing is kept outside the Maildir: the clean-up is plain moves, and the Trash
+is the one every mail client already knows.
 
 ## Accounts and tabs
 

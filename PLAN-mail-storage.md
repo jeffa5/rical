@@ -62,3 +62,20 @@ the 200 biggest messages 20 ms. So the view can recompute on every click.
   duplicates match within one account (the first folder under the mail
   root), the keeper is the All Mail copy when there is one, and the view
   says why. Never offer to remove the keeper.
+
+## Status
+
+- M1 data layer: done (`rical-maildir::storage`).
+- M2 Storage view: done (`gS`).
+- M3 bulk action: done. `r` review (a `Place::Found` list, since the
+  built-in search re-runs its text as a query), `D` duplicates, `d` cleanup
+  with the safety dialog, one undo step (`Undo::Batch`).
+  - **Gmail-style accounts** (a folder named All Mail): an extra copy is
+    *removed*, not trashed, because moving a label copy to Gmail's Trash
+    trashes the message itself, keeper included. The keeper is checked still
+    there, same size, before each removal; `u` copies it back (`Undo::Removed`).
+  - On the real index: 23,491 extra copies, 3.2 GB, found in 0.65 s (mostly
+    Archive, [Gmail]/Important and the Sent folders).
+  - Emptying the Trash is not part of this (irreversible); the summary does
+    not yet show what is in Trash waiting to be emptied.
+- M4: not started.

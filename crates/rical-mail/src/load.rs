@@ -94,7 +94,7 @@ impl State {
                     .map(|f| (f.clone(), f.name.clone()))
                     .collect()
             }
-            Place::Outbox => Vec::new(),
+            Place::Outbox | Place::Found(_) => Vec::new(),
         };
         Job {
             generation: self.generation,
@@ -189,6 +189,14 @@ impl Job {
                 } else {
                     store::list_links(&State::search_dir())
                 };
+                all.sort_by_key(|m| std::cmp::Reverse(m.date));
+                for m in &all {
+                    notes.insert(m.path.clone(), format!("in {}", m.folder));
+                }
+                all
+            }
+            Place::Found(_) => {
+                let mut all = store::list_links(&State::search_dir());
                 all.sort_by_key(|m| std::cmp::Reverse(m.date));
                 for m in &all {
                     notes.insert(m.path.clone(), format!("in {}", m.folder));

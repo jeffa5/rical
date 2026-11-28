@@ -220,7 +220,10 @@ pub static SPECS: &[Spec] = &[
             "Pick messages to act on together: toggle this one and move on, its whole conversation, all, or none",
         )
     },
-    spec("undo", "Undo the last move or mark"),
+    Spec {
+        contexts: LIST.or(STORAGE),
+        ..spec("undo", "Undo the last move or mark, or clean-up")
+    },
     // what is in it
     spec("links", "List the links in the message, and open one"),
     Spec {
@@ -357,6 +360,27 @@ pub static SPECS: &[Spec] = &[
         ..spec(
             "scan",
             "Count the folders that have not been counted yet, and what changed",
+        )
+    },
+    Spec {
+        contexts: STORAGE,
+        ..spec(
+            "duplicates",
+            "Narrow to messages that are in more than one place, or back (the copy to keep is chosen for you)",
+        )
+    },
+    Spec {
+        contexts: STORAGE,
+        ..spec(
+            "review",
+            "Look at the messages picked as a list, to read and act on them one by one",
+        )
+    },
+    Spec {
+        contexts: STORAGE,
+        ..spec(
+            "cleanup",
+            "Move the messages picked to the Trash (asks first; undo brings them back)",
         )
     },
     Spec {

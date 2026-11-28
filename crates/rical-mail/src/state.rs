@@ -26,6 +26,8 @@ pub enum Place {
     Unified(Role),
     /// The messages a search found, by its query.
     Search(String),
+    /// Messages picked from anywhere (the Storage view's), as a list of their own.
+    Found(String),
 }
 
 /// Someone to complete an address with.
@@ -53,6 +55,13 @@ pub enum Undo {
     Flags {
         now: PathBuf,
         before: Flags,
+    },
+    /// A copy of a message that was removed because another stays: undone
+    /// by copying that one back into the folder.
+    Removed {
+        keeper: PathBuf,
+        folder: PathBuf,
+        flags: Flags,
     },
     /// Several at once, undone together.
     Batch(Vec<Undo>),
@@ -176,7 +185,7 @@ impl State {
     pub fn folder(&self) -> Option<&Folder> {
         match &self.place {
             Place::Folder(p) => self.folders.iter().find(|f| &f.path == p),
-            Place::Outbox | Place::Search(_) | Place::Unified(_) => None,
+            Place::Outbox | Place::Search(_) | Place::Found(_) | Place::Unified(_) => None,
         }
     }
 
@@ -184,6 +193,7 @@ impl State {
         match &self.place {
             Place::Outbox => "Outbox".to_owned(),
             Place::Search(q) => format!("Search: {q}"),
+            Place::Found(label) => label.clone(),
             Place::Unified(r) => unified_title(*r).to_owned(),
             Place::Folder(_) => self.folder().map_or("Mail".to_owned(), |f| f.name.clone()),
         }
@@ -248,7 +258,11 @@ impl State {
     /// How the list is laid out: in conversations or not, and the order.
     pub fn layout(&self) -> Layout {
         Layout {
-            threaded: self.threaded && !matches!(self.place, Place::Outbox | Place::Search(_)),
+            threaded: self.threaded
+                && !matches!(
+                    self.place,
+                    Place::Outbox | Place::Search(_) | Place::Found(_)
+                ),
             sort: self.sort,
             reverse: self.sort_reverse,
         }

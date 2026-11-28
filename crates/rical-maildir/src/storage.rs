@@ -152,6 +152,12 @@ pub struct Found {
     pub flagged: bool,
     pub unread: bool,
 }
+/// A copy that is not needed, and the copy of the same message that stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extra {
+    pub copy: Found,
+    pub keeper: PathBuf,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
@@ -470,6 +476,100 @@ pub fn messages(dir: &Path, f: &Filter, order: Order, limit: usize) -> Vec<Found
         })
 }
 
+/// How much a copy in this folder is the one to keep: lower is better.
+/// Gmail's All Mail holds the message itself (the other folders are its
+/// labels), then the inbox and archives, and Sent last.
+fn keep_rank(folder: &Path) -> u8 {
+    let name = folder.to_string_lossy().to_lowercase();
+    let last = name.rsplit('/').next().unwrap_or("");
+    if last.contains("all mail") {
+        0
+    } else if last == "inbox" {
+        1
+    } else if last.contains("sent") {
+        4
+    } else if last.contains("archive") {
+        2
+    } else {
+        3
+    }
+}
+
+/// The copies that are not needed: of each message that is in more than one
+/// place in the same account (`account` says which a folder is in), with the same
+/// Message-ID and size, every copy but the one to keep (see [`keep_rank`];
+/// a flagged copy before an unflagged one, then the oldest). Folders in
+/// `f.exclude` take no part: a copy there is not one to keep nor to remove.
+/// Of those, the ones the rest of `f` picks, oldest first, each with the
+/// copy that is kept.
+pub fn extras(dir: &Path, account: &dyn Fn(&Path) -> String, f: &Filter) -> Vec<Extra> {
+    use std::collections::HashMap;
+    let all = Filter {
+        exclude: f.exclude.clone(),
+        duplicates: true,
+        ..Filter::default()
+    };
+    let index = cache::open_index(dir);
+    let (wh, args) = clause(&all);
+    let sql = format!(
+        "SELECT folder, sub, file, size, date, message_id, ({FLAGS}) LIKE '%F%' \
+         FROM messages {wh} ORDER BY folder, name"
+    );
+    type Copy = (PathBuf, PathBuf, i64, i64, bool); // folder, path, size, date, flagged
+    let mut groups: HashMap<(String, String, i64), Vec<Copy>> = HashMap::new();
+    {
+        let conn = index.conn();
+        let rows = conn.prepare(&sql).and_then(|mut st| {
+            st.query_map(params_from_iter(args.iter()), |r| {
+                let folder = rical_index::path(r.get::<_, Vec<u8>>(0)?);
+                let (sub, file): (String, String) = (r.get(1)?, r.get(2)?);
+                let account = account(&folder);
+                let size: i64 = r.get(3)?;
+                Ok((
+                    (account, r.get::<_, String>(5)?, size),
+                    (
+                        folder.clone(),
+                        folder.join(sub).join(file),
+                        size,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(6)? != 0,
+                    ),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        });
+        for (key, copy) in rows.unwrap_or_default() {
+            groups.entry(key).or_default().push(copy);
+        }
+    }
+    let mut remove: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for copies in groups.values_mut() {
+        if copies.len() < 2 {
+            continue;
+        }
+        copies.sort_by(|a, b| {
+            keep_rank(&a.0)
+                .cmp(&keep_rank(&b.0))
+                .then(b.4.cmp(&a.4))
+                .then(a.3.cmp(&b.3))
+                .then(a.1.cmp(&b.1))
+        });
+        let keeper = copies[0].1.clone();
+        remove.extend(copies.iter().skip(1).map(|c| (c.1.clone(), keeper.clone())));
+    }
+    let rest = Filter {
+        duplicates: false,
+        ..f.clone()
+    };
+    messages(dir, &rest, Order::Oldest, usize::MAX >> 1)
+        .into_iter()
+        .filter_map(|copy| {
+            let keeper = remove.get(&copy.path)?.clone();
+            Some(Extra { copy, keeper })
+        })
+        .collect()
+}
+
 /// The folders the index has listed (by their paths): the others are not in
 /// any total until [`scan`] reads them.
 pub fn scanned(dir: &Path) -> HashSet<PathBuf> {
@@ -783,6 +883,125 @@ mod tests {
         assert!(old[0].flagged && !old[0].unread);
     }
 
+    /// Mailboxes as `account/folder`, each with the messages (flags, raw) it holds.
+    fn accounts(
+        spec: &[(&str, &[(&str, String)])],
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, Vec<Folder>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("mail");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut folders = Vec::new();
+        for (name, msgs) in spec {
+            let p = root.join(name);
+            for s in ["cur", "new", "tmp"] {
+                std::fs::create_dir_all(p.join(s)).unwrap();
+            }
+            for (flags, raw) in *msgs {
+                let file = format!("{}:2,{flags}", store::unique_name());
+                std::fs::write(p.join("cur").join(file), raw).unwrap();
+            }
+            folders.push(Folder {
+                name: (*name).into(),
+                path: p,
+                role: Role::Other,
+                unread: 0,
+                total: 0,
+            });
+        }
+        scan(&cache, &folders, |_, _| true);
+        (dir, root, cache, folders)
+    }
+
+    /// The account of a folder under `root`: the first folder in its path.
+    fn acct(root: &Path) -> impl Fn(&Path) -> String + '_ {
+        move |f| {
+            f.strip_prefix(root)
+                .ok()
+                .and_then(|p| p.components().next())
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn of_copies_the_one_to_keep_is_all_mail_then_inbox_and_only_within_an_account() {
+        let m = |id: &str, pad: usize| mail("A <a@x.example>", "Hi", id, NOW - DAY, pad, false);
+        let (_d, root, cache, _f) = accounts(&[
+            ("g/INBOX", &[("S", m("one@x", 100)), ("S", m("two@x", 100))]),
+            ("g/Archive", &[("S", m("one@x", 100))]),
+            (
+                "g/[Gmail]/All Mail",
+                &[("S", m("one@x", 100)), ("S", m("two@x", 100))],
+            ),
+            ("g/Starred", &[("FS", m("three@x", 100))]),
+            (
+                "g/Other",
+                &[("S", m("three@x", 100)), ("S", m("four@x", 100))],
+            ),
+            // another account has the same mail: not a duplicate of g's
+            (
+                "h/INBOX",
+                &[("S", m("one@x", 100)), ("S", m("four@x", 100))],
+            ),
+            // same id, different size: not the same message
+            ("h/Archive", &[("S", m("four@x", 5000))]),
+        ]);
+        let got = extras(&cache, &acct(&root), &Filter::default());
+        let places: Vec<String> = got
+            .iter()
+            .map(|m| {
+                m.copy
+                    .folder
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let mut places = places;
+        places.sort();
+        // one@x: kept in All Mail, so INBOX and Archive go; two@x: INBOX goes;
+        // three@x: the flagged copy is kept, so Other goes
+        assert_eq!(
+            places,
+            ["g/Archive", "g/INBOX", "g/INBOX", "g/Other"],
+            "{places:?}"
+        );
+        assert!(
+            got.iter()
+                .all(|m| m.copy.path.is_file() && m.keeper.is_file())
+        );
+
+        // a folder left out takes no part: its copy is neither kept nor removed
+        let f = Filter {
+            exclude: vec![root.join("g/[Gmail]/All Mail")],
+            ..Filter::default()
+        };
+        let got = extras(&cache, &acct(&root), &f);
+        let mut places: Vec<String> = got
+            .iter()
+            .map(|m| {
+                m.copy
+                    .folder
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        places.sort();
+        // one@x is now in INBOX and Archive: Archive goes; two@x only in INBOX
+        assert_eq!(places, ["g/Archive", "g/Other"], "{places:?}");
+
+        // and what the rest of the filter picks is all that is returned
+        let f = Filter {
+            folders: Some(vec![root.join("g/Archive")]),
+            ..Filter::default()
+        };
+        assert_eq!(extras(&cache, &acct(&root), &f).len(), 1);
+    }
+
     #[test]
     fn a_rescan_sees_what_went_and_what_came() {
         let (dir, cache) = indexed();
@@ -866,5 +1085,47 @@ mod timing {
         let t = std::time::Instant::now();
         let s = scanned(&dir);
         println!("scanned folders: {} in {:?}", s.len(), t.elapsed());
+        if let Some(root) = std::env::var_os("RICAL_TIMING_ROOT") {
+            let root = PathBuf::from(root);
+            let t = std::time::Instant::now();
+            let got = extras(
+                &dir,
+                &|f| {
+                    f.strip_prefix(&root)
+                        .ok()
+                        .and_then(|p| p.components().next())
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                },
+                &Filter::default(),
+            );
+            let bytes: u64 = got.iter().map(|m| m.copy.size).sum();
+            println!(
+                "extras: {} copies, {:.2} GB, in {:?}",
+                got.len(),
+                bytes as f64 / 1e9,
+                t.elapsed()
+            );
+            let mut by: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+            for m in &got {
+                let e = by
+                    .entry(
+                        m.copy
+                            .folder
+                            .strip_prefix(&root)
+                            .unwrap_or(&m.copy.folder)
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                    .or_default();
+                e.0 += 1;
+                e.1 += m.copy.size;
+            }
+            let mut v: Vec<_> = by.into_iter().collect();
+            v.sort_by_key(|(_, (_, b))| std::cmp::Reverse(*b));
+            for (f, (n, b)) in v.iter().take(8) {
+                println!("  extra in {f}: {n} copies, {} MB", b >> 20);
+            }
+        }
     }
 }

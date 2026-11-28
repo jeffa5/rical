@@ -476,7 +476,10 @@ impl Window {
         } else if self.split.shows_content() {
             self.split.set_show_content(false);
             self.focus_view();
-        } else if matches!(self.state.borrow().place, Place::Search(_)) {
+        } else if matches!(
+            self.state.borrow().place,
+            Place::Search(_) | Place::Found(_)
+        ) {
             // out of the results: back to where the search began
             let before = self.state.borrow_mut().before_search.take();
             let place = before.unwrap_or_else(|| {
@@ -769,13 +772,24 @@ impl Window {
 
     /// Undo one step (or each of a batch), adding where what was moved
     /// back is now to `back`.
-    fn undo_step(u: Undo, back: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+    pub(crate) fn undo_step(u: Undo, back: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
         match u {
             Undo::Moved { now, back_to } => {
                 back.push(store::move_to(&now, &back_to).map_err(|e| format!("{e:#}"))?);
             }
             Undo::Flags { now, before } => {
                 store::set_flags(&now, before).map_err(|e| format!("{e:#}"))?;
+            }
+            Undo::Removed {
+                keeper,
+                folder,
+                flags,
+            } => {
+                let bytes = std::fs::read(&keeper)
+                    .map_err(|e| format!("the copy that stays is gone: {e}"))?;
+                back.push(
+                    store::deliver(&folder, &bytes, flags, false).map_err(|e| format!("{e:#}"))?,
+                );
             }
             Undo::Batch(all) => {
                 for u in all.into_iter().rev() {
@@ -1635,5 +1649,43 @@ impl Window {
             if s.sort_reverse { ", reversed" } else { "" }
         ));
         Ok(())
+    }
+}
+
+impl Window {
+    /// Show `paths` (messages from anywhere) as a list of their own, as a
+    /// search's results are, and go to the mail tab.
+    pub fn show_found(
+        self: &Rc<Self>,
+        paths: &[std::path::PathBuf],
+        label: &str,
+    ) -> Result<(), String> {
+        store::write_links(&crate::state::State::search_dir(), paths)
+            .map_err(|e| format!("{e:#}"))?;
+        self.tab_command("mail")?;
+        {
+            let mut s = self.state.borrow_mut();
+            if !matches!(s.place, Place::Search(_) | Place::Found(_)) {
+                s.before_search = Some(s.place.clone());
+            }
+        }
+        self.go(Place::Found(label.to_owned()));
+        self.toast(&format!("{} messages. Esc goes back", paths.len()));
+        Ok(())
+    }
+
+    /// What follows a bulk change of mail made elsewhere (the Storage tab):
+    /// keep the undo, forget the messages that went, show the rest again.
+    pub fn bulk_done(self: &Rc<Self>, undo: Undo, gone: &[std::path::PathBuf], said: &str) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.push_undo(undo);
+            s.removed_all(gone);
+            s.picked.clear();
+        }
+        self.quiet();
+        self.reload_folders(|w| w.fill_folders());
+        self.refresh();
+        self.toast(said);
     }
 }
