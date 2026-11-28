@@ -29,6 +29,8 @@ pub const APP_FULL_NAME: &str = "Mail (rical)";
 /// The window's look on top of the shared one.
 const CSS: &str = "
 .rical-body { background: transparent; }
+.filter-chip { padding: 1px 10px; min-height: 0; border-radius: 99px; font-size: 0.85em; background: alpha(@accent_bg_color, 0.15); color: @accent_color; }
+.filter-chip:hover { background: alpha(@accent_bg_color, 0.3); }
 ";
 
 fn main() -> glib::ExitCode {

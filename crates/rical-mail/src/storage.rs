@@ -165,7 +165,7 @@ pub struct Storage {
     slice_buttons: Vec<(Slice, gtk::ToggleButton)>,
     summary: gtk::Label,
     scanning: gtk::Label,
-    chips: gtk::FlowBox,
+    chips: adw::WrapBox,
     clear_button: gtk::Button,
     list: gtk::ListBox,
     more: gtk::Label,
@@ -275,21 +275,19 @@ impl Storage {
             slice_buttons.push((s, b));
         }
         root.append(&bar);
-
         bar.set_can_focus(false);
-        let chips = gtk::FlowBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .max_children_per_line(12)
-            .column_spacing(6)
-            .row_spacing(4)
-            .homogeneous(false)
-            .halign(gtk::Align::Start)
+
+        let chips = adw::WrapBox::builder()
+            .child_spacing(6)
+            .line_spacing(4)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
             .build();
         let clear_button = gtk::Button::builder()
             .label("Clear Filters")
             .tooltip_text("Back to everything (H)")
             .css_classes(["flat", "caption"])
-            .valign(gtk::Align::Start)
+            .valign(gtk::Align::Center)
             .visible(false)
             .focusable(false)
             .build();
@@ -648,7 +646,7 @@ impl Storage {
             let b = gtk::Button::builder()
                 .label(format!("{w}  ✕"))
                 .tooltip_text("Remove this filter")
-                .css_classes(["pill", "caption"])
+                .css_classes(["filter-chip"])
                 .focusable(false)
                 .build();
             let weak = self.me.borrow().clone();
@@ -664,7 +662,7 @@ impl Storage {
                     None => s.set_hide_trash(false),
                 }
             });
-            self.chips.insert(&b, -1);
+            self.chips.append(&b);
         }
         // rows
         let selected = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
