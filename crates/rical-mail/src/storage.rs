@@ -62,9 +62,17 @@ fn date_text(ts: i64) -> String {
         .unwrap_or_default()
 }
 
+/// A chip's way of switching its own part of the filter off.
+type Drop = fn(&mut Filter);
+
 /// What the filter picks, as the words on its chips.
 fn chips(f: &Filter, root: &std::path::Path) -> Vec<String> {
-    let mut out = Vec::new();
+    removable(f, root).into_iter().map(|(w, _)| w).collect()
+}
+
+/// The chips, each with what clicking it removes.
+fn removable(f: &Filter, root: &std::path::Path) -> Vec<(String, Drop)> {
+    let mut out: Vec<(String, Drop)> = Vec::new();
     if let Some(list) = &f.folders {
         let names: Vec<String> = list
             .iter()
@@ -75,51 +83,70 @@ fn chips(f: &Filter, root: &std::path::Path) -> Vec<String> {
                     .into_owned()
             })
             .collect();
-        out.push(format!("in {}", names.join(", ")));
+        out.push((format!("in {}", names.join(", ")), |f| f.folders = None));
     }
     if let Some(s) = &f.sender {
-        out.push(format!("from {s}"));
+        out.push((format!("from {s}"), |f| f.sender = None));
     }
     if let Some(d) = &f.domain {
-        out.push(format!("from @{d}"));
+        out.push((format!("from @{d}"), |f| f.domain = None));
     }
+    let dated: Drop = |f| {
+        f.since = None;
+        f.before = None;
+    };
     match (f.since, f.before) {
-        (Some(a), Some(b)) => out.push(format!("dated {} – {}", date_text(a), date_text(b - 1))),
-        (Some(a), None) => out.push(format!("since {}", date_text(a))),
-        (None, Some(b)) => out.push(format!("before {}", date_text(b))),
+        (Some(a), Some(b)) => out.push((
+            format!("dated {} – {}", date_text(a), date_text(b - 1)),
+            dated,
+        )),
+        (Some(a), None) => out.push((format!("since {}", date_text(a)), dated)),
+        (None, Some(b)) => out.push((format!("before {}", date_text(b)), dated)),
         _ => {}
     }
+    let sized: Drop = |f| {
+        f.larger = None;
+        f.smaller = None;
+    };
     match (f.larger, f.smaller) {
-        (Some(a), Some(b)) => out.push(format!("{} to {}", size_text(a), size_text(b))),
-        (Some(a), None) => out.push(format!("over {}", size_text(a))),
-        (None, Some(b)) => out.push(format!("under {}", size_text(b))),
+        (Some(a), Some(b)) => out.push((format!("{} to {}", size_text(a), size_text(b)), sized)),
+        (Some(a), None) => out.push((format!("over {}", size_text(a)), sized)),
+        (None, Some(b)) => out.push((format!("under {}", size_text(b)), sized)),
         _ => {}
     }
-    for (v, yes, no) in [
-        (f.attachments, "with attachments", "no attachments"),
-        (f.unread, "unread", "read"),
-        (f.flagged, "flagged", "not flagged"),
-        (f.answered, "answered", "not answered"),
-    ] {
+    let flags: [(Option<bool>, &str, &str, Drop); 4] = [
+        (f.attachments, "with attachments", "no attachments", |f| {
+            f.attachments = None
+        }),
+        (f.unread, "unread", "read", |f| f.unread = None),
+        (f.flagged, "flagged", "not flagged", |f| f.flagged = None),
+        (f.answered, "answered", "not answered", |f| {
+            f.answered = None
+        }),
+    ];
+    for (v, yes, no, drop) in flags {
         if let Some(on) = v {
-            out.push((if on { yes } else { no }).to_owned());
+            out.push(((if on { yes } else { no }).to_owned(), drop));
         }
     }
     if f.duplicates {
-        out.push("also somewhere else".to_owned());
+        out.push(("also somewhere else".to_owned(), |f| f.duplicates = false));
     }
     if let Some(l) = &f.list {
-        out.push(if l.is_empty() {
+        let words = if l.is_empty() {
             "not from a list".to_owned()
         } else {
             format!("list {l}")
-        });
+        };
+        out.push((words, |f| f.list = None));
     }
     if let Some(b) = f.bulk {
-        out.push((if b { "bulk mail" } else { "not bulk mail" }).to_owned());
+        let words = (if b { "bulk mail" } else { "not bulk mail" }).to_owned();
+        out.push((words, |f| f.bulk = None));
     }
     if let Some(k) = &f.kind {
-        out.push(format!("with {}", storage::kind_label(k).to_lowercase()));
+        let words = format!("with {}", storage::kind_label(k).to_lowercase());
+        out.push((words, |f| f.kind = None));
     }
     out
 }
@@ -139,6 +166,7 @@ pub struct Storage {
     summary: gtk::Label,
     scanning: gtk::Label,
     chips: gtk::FlowBox,
+    clear_button: gtk::Button,
     list: gtk::ListBox,
     more: gtk::Label,
     biggest: gtk::ListBox,
@@ -257,7 +285,18 @@ impl Storage {
             .homogeneous(false)
             .halign(gtk::Align::Start)
             .build();
-        root.append(&chips);
+        let clear_button = gtk::Button::builder()
+            .label("Clear Filters")
+            .tooltip_text("Back to everything (H)")
+            .css_classes(["flat", "caption"])
+            .valign(gtk::Align::Start)
+            .visible(false)
+            .focusable(false)
+            .build();
+        let chip_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        chip_row.append(&chips);
+        chip_row.append(&clear_button);
+        root.append(&chip_row);
 
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Single)
@@ -350,6 +389,7 @@ impl Storage {
             summary,
             scanning,
             chips,
+            clear_button,
             list,
             more,
             biggest,
@@ -379,6 +419,14 @@ impl Storage {
                 s.set_hide_trash(t.is_active());
             }
         });
+        {
+            let weak = Rc::downgrade(&s);
+            s.clear_button.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.widen(true);
+                }
+            });
+        }
         for (button, line) in [(&review_button, "review"), (&clean_button, "cleanup")] {
             let weak = Rc::downgrade(&s);
             button.connect_clicked(move |_| {
@@ -587,19 +635,37 @@ impl Storage {
         while let Some(c) = self.chips.first_child() {
             self.chips.remove(&c);
         }
-        let mut words = chips(&picked, &root);
+        let mut words: Vec<(String, Option<Drop>)> = removable(&picked, &root)
+            .into_iter()
+            .map(|(w, d)| (w, Some(d)))
+            .collect();
         if self.hide_trash.get() {
-            words.push("not in the Trash".to_owned());
+            words.push(("not in the Trash".to_owned(), None));
         }
         self.chips.set_visible(!words.is_empty());
-        for w in &words {
-            let l = gtk::Label::builder()
-                .label(w)
+        self.clear_button.set_visible(!words.is_empty());
+        for (w, drop) in words.iter().cloned() {
+            let b = gtk::Button::builder()
+                .label(format!("{w}  ✕"))
+                .tooltip_text("Remove this filter")
                 .css_classes(["pill", "caption"])
+                .focusable(false)
                 .build();
-            self.chips.insert(&l, -1);
+            let weak = self.me.borrow().clone();
+            b.connect_clicked(move |_| {
+                let Some(s) = weak.upgrade() else { return };
+                match drop {
+                    Some(drop) => {
+                        let was = s.filter.borrow().clone();
+                        drop(&mut s.filter.borrow_mut());
+                        s.before.borrow_mut().push(was);
+                        s.refresh();
+                    }
+                    None => s.set_hide_trash(false),
+                }
+            });
+            self.chips.insert(&b, -1);
         }
-
         // rows
         let selected = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
         while let Some(c) = self.list.first_child() {
@@ -774,6 +840,16 @@ impl Storage {
     }
 
     fn widen(self: &Rc<Self>, all: bool) {
+        if all && self.hide_trash.get() {
+            self.hide_trash.set(false);
+            self.quiet.set(true);
+            self.trash_toggle.set_active(false);
+            self.quiet.set(false);
+            if self.before.borrow().is_empty() && *self.filter.borrow() == Filter::default() {
+                self.refresh();
+                return;
+            }
+        }
         let prev = if all {
             let first = self.before.borrow().first().cloned();
             self.before.borrow_mut().clear();
