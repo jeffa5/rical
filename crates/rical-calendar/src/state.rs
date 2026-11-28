@@ -386,15 +386,19 @@ impl State {
             .filter(|o| !self.hidden.contains(&o.calendar))
             .collect::<Vec<_>>();
         if days.contains(&today) {
-            occurrences.extend(
-                self.vdir
-                    .tasks_on(today, self.local)
-                    .into_iter()
-                    .filter(|t| {
-                        !self.hidden.contains(&t.calendar) && t.is_overdue(today, self.local)
-                    })
-                    .map(|t| t.on_day(today)),
-            );
+            let carried = self
+                .vdir
+                .tasks_on(today, self.local)
+                .into_iter()
+                .filter(|t| !self.hidden.contains(&t.calendar) && t.is_overdue(today, self.local))
+                .collect::<Vec<_>>();
+            // a carried task lives on today, not also on its old due day
+            occurrences.retain(|o| {
+                o.kind != Kind::Todo
+                    || o.start.date(self.local) >= today
+                    || !carried.iter().any(|t| t.path == o.path)
+            });
+            occurrences.extend(carried.iter().map(|t| t.on_day(today)));
         }
         let occurrences = Rc::new(occurrences);
         *self.cache.borrow_mut() = Some(Cache {
