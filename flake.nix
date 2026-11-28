@@ -86,6 +86,23 @@
       default = rical;
     };
 
+    # nix run .#rical-mail (and rical-calendar, rical-contacts, rical-mail-queue,
+    # rical for the command line); plain `nix run` opens the calendar
+    apps.${system} = let
+      app = name: description: {
+        type = "app";
+        program = "${rical}/bin/${name}";
+        meta.description = description;
+      };
+    in rec {
+      rical = app "rical" "Command line for the calendar: list, add, edit, done, delete";
+      rical-calendar = app "rical-calendar" "Calendar and tasks over a vdir of .ics files";
+      rical-contacts = app "rical-contacts" "Contacts over a folder of vCards";
+      rical-mail = app "rical-mail" "Mail over Maildir folders";
+      rical-mail-queue = app "rical-mail-queue" "Send queue for rical-mail";
+      default = rical-calendar;
+    };
+
     # pkgs.rical, as nix-home consumes papers and tasknet
     overlays.default = final: prev: {
       rical = self.packages.${final.stdenv.hostPlatform.system}.default;
