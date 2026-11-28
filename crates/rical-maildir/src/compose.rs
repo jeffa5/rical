@@ -32,7 +32,7 @@ pub struct Inline {
     pub data: Vec<u8>,
 }
 
-/// The HTML of a message being forwarded, sent along as the HTML
+/// The HTML of a message being forwarded or replied to, sent along as the HTML
 /// alternative (after what was written above it) with its own images.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Quoted {
@@ -71,7 +71,7 @@ pub struct Draft {
     pub calendar: Option<(String, String)>,
     /// Messages to send as attachments (forwarding as an attachment).
     pub forwarded: Vec<PathBuf>,
-    /// The HTML of the message being forwarded in the body.
+    /// The HTML of the message being answered, quoted in the body.
     pub quoted: Option<Quoted>,
 }
 
@@ -200,7 +200,11 @@ pub fn reply(o: &Opened, me: &[Mailbox], all: bool, width: usize) -> Draft {
         markdown: false,
         calendar: None,
         forwarded: Vec::new(),
-        quoted: None,
+        quoted: if o.has_html {
+            crate::read::quotable_html(&o.path).ok().flatten()
+        } else {
+            None
+        },
     }
 }
 
@@ -566,35 +570,78 @@ fn filename_params(name: &str) -> String {
     }
 }
 
+/// Where the quoted message sits in a body: what was written before it,
+/// the lines that introduce it (the forward's header, or "X wrote:"), and
+/// what was written after it.
+pub struct QuoteLayout {
+    pub before: String,
+    pub lead: Vec<String>,
+    pub after: String,
+}
+
+/// Find the quoted message in a body: a forward's mark and header, or a
+/// reply's one run of `>` lines. None when there is no clean place for the
+/// original (the quote was removed, or answers are written between its lines).
+pub fn quote_layout(body: &str) -> Option<QuoteLayout> {
+    let body = body.replace("\r\n", "\n");
+    let lines: Vec<&str> = body.lines().collect();
+    let join = |l: &[&str]| l.join("\n");
+    if let Some(m) = lines.iter().position(|l| l.starts_with(FORWARD_MARK)) {
+        let end = lines[m..]
+            .iter()
+            .position(|l| l.trim().is_empty())
+            .map_or(lines.len(), |n| m + n);
+        return Some(QuoteLayout {
+            before: join(&lines[..m]),
+            lead: lines[m..end].iter().map(|l| (*l).to_owned()).collect(),
+            after: String::new(),
+        });
+    }
+    let quoted = |l: &&str| l.starts_with('>');
+    let first = lines.iter().position(quoted)?;
+    let run = lines[first..].iter().take_while(|l| quoted(l)).count();
+    let end = first + run;
+    if lines[end..].iter().any(quoted) {
+        return None;
+    }
+    let lead = first > 0 && lines[first - 1].trim_end().ends_with("wrote:");
+    let start = first - usize::from(lead);
+    Some(QuoteLayout {
+        before: join(&lines[..start]),
+        lead: lines[start..first]
+            .iter()
+            .map(|l| (*l).to_owned())
+            .collect(),
+        after: join(&lines[end..]),
+    })
+}
+
 impl Draft {
-    /// The HTML alternative of a forward: what was written (Markdown if it
-    /// is on, else paragraphs), the forwarded message's header, then its
+    /// The HTML alternative with a quoted message: what was written (Markdown
+    /// if it is on, else paragraphs), what introduces the message, then its
     /// own HTML, in a related part if it has images.
-    fn forward_html_part(&self, q: &Quoted) -> String {
-        let body = self.body.replace("\r\n", "\n");
-        let (intro, rest) = match body.find(FORWARD_MARK) {
-            Some(i) => body.split_at(i),
-            None => (body.as_str(), ""),
+    fn quoted_html_part(&self, q: &Quoted, layout: &QuoteLayout) -> String {
+        let written = |text: &str| {
+            if self.markdown {
+                crate::markdown::to_html(text)
+            } else {
+                text.split("\n\n")
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| format!("<p>{}</p>\n", escape_html(p).replace('\n', "<br>\n")))
+                    .collect()
+            }
         };
-        let written = if self.markdown {
-            crate::markdown::to_html(intro)
-        } else {
-            intro
-                .split("\n\n")
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(|p| format!("<p>{}</p>\n", escape_html(p).replace('\n', "<br>\n")))
-                .collect()
-        };
-        // the mark and the header lines after it, up to a blank line
-        let header: String = rest
-            .split('\n')
-            .take_while(|l| !l.trim().is_empty())
+        let lead: String = layout
+            .lead
+            .iter()
             .map(|l| format!("{}<br>\n", escape_html(l)))
             .collect();
         let html = format!(
-            "<html><body>\n{written}<div>{header}</div>\n<blockquote style=\"margin:0 0 0 .5em;padding-left:1em;border-left:2px solid #ccc\">\n<!--rical-quoted-->{}<!--/rical-quoted-->\n</blockquote>\n</body></html>",
-            q.html
+            "<html><body>\n{}<div>{lead}</div>\n<blockquote style=\"margin:0 0 0 .5em;padding-left:1em;border-left:2px solid #ccc\">\n<!--rical-quoted-->{}<!--/rical-quoted-->\n</blockquote>\n{}</body></html>",
+            written(&layout.before),
+            q.html,
+            written(&layout.after),
         );
         let part = format!(
             "Content-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\n{}\n",
@@ -696,7 +743,8 @@ impl Draft {
         if self.markdown {
             head += "X-Rical-Markdown: yes\n";
         }
-        if self.quoted.is_some() {
+        let quote = self.quoted.as_ref().zip(quote_layout(&self.body));
+        if quote.is_some() {
             head += "X-Rical-Quoted: yes\n";
         }
         head += "MIME-Version: 1.0\n";
@@ -718,11 +766,11 @@ impl Draft {
                 "Content-Type: multipart/alternative; boundary=\"{alt}\"\n\n--{alt}\n{plain_part}--{alt}\nContent-Type: text/calendar; charset=utf-8; method={method}\nContent-Transfer-Encoding: quoted-printable\n\n{}\n--{alt}--\n",
                 qp(&ics.replace("\r\n", "\n"))
             )
-        } else if let Some(q) = &self.quoted {
+        } else if let Some((q, layout)) = &quote {
             let alt = format!("rical-alt-{}", unique_name().replace(['.', ':'], "-"));
             format!(
                 "Content-Type: multipart/alternative; boundary=\"{alt}\"\n\n--{alt}\n{plain_part}--{alt}\n{}--{alt}--\n",
-                self.forward_html_part(q)
+                self.quoted_html_part(q, layout)
             )
         } else if self.markdown {
             let alt = format!("rical-alt-{}", unique_name().replace(['.', ':'], "-"));
@@ -903,6 +951,48 @@ mod tests {
         );
         // short lines stay as they were
         assert_eq!(rewrap_overlong("> Thanks,\n> Ann", 72), "> Thanks,\n> Ann");
+    }
+
+    #[test]
+    fn replying_to_html_quotes_it_where_the_quote_is_and_not_when_interleaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orig");
+        std::fs::write(&src, "Message-ID: <a@x>\nFrom: Ann <ann@x.example>\nTo: me@y.example\nSubject: Hi\nMIME-Version: 1.0\nContent-Type: text/html; charset=utf-8\n\n<p>Hello <b>there</b></p>\n").unwrap();
+        let o = read::open(&src).unwrap();
+        let d = reply(&o, &me(), false, 72);
+        assert!(d.quoted.is_some());
+        let sent_html = |d: &Draft| {
+            String::from_utf8(d.to_bytes(Local::now()).unwrap())
+                .unwrap()
+                .contains("X-Rical-Quoted: yes")
+        };
+        let html_of = |d: &Draft| {
+            let bytes = d.to_bytes(Local::now()).unwrap();
+            let m = mail_parser::MessageParser::new().parse(&bytes).unwrap();
+            m.root().body_html(0).map(|h| h.into_owned())
+        };
+        // written below the quote
+        let mut below = d.clone();
+        below.body += "Thanks, see you.";
+        let html = html_of(&below).unwrap();
+        assert!(
+            html.contains("<b>there</b>") && html.contains("wrote:"),
+            "{html}"
+        );
+        assert!(html.find("wrote:") < html.find("see you"), "{html}");
+        // written above it
+        let mut above = d.clone();
+        above.body = format!("On it!\n\n{}", above.body);
+        let html = html_of(&above).unwrap();
+        assert!(html.find("On it!") < html.find("<b>there</b>"), "{html}");
+        // answers between its lines: no clean place for the original
+        let mut inline = d.clone();
+        inline.body = "Ann wrote:\n> Hello\nMy answer\n> there\n".into();
+        assert!(!sent_html(&inline));
+        // the quote removed
+        let mut gone = d.clone();
+        gone.body = "Just this".into();
+        assert!(!sent_html(&gone));
     }
 
     #[test]

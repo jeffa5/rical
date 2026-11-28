@@ -800,8 +800,8 @@ impl Compose {
         if self.markdown.get() {
             s += " · Markdown";
         }
-        if self.quoted.is_some() {
-            s += " · sends the forwarded message's HTML too";
+        if self.quoted.is_some() && lib::quote_layout(&text).is_some() {
+            s += " · sends the quoted message's HTML too";
         }
         if over > 0 {
             s += &format!(
