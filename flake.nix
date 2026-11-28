@@ -53,7 +53,9 @@
       preFixup = ''
         gappsWrapperArgs+=(--suffix XDG_DATA_DIRS : "${pkgs.adwaita-icon-theme}/share:${pkgs.hicolor-icon-theme}/share")
       '';
-      buildInputs = [pkgs.gtk4 pkgs.libadwaita pkgs.webkitgtk_6_0];
+      # glib-networking is what lets WebKit fetch anything over https: without
+      # it a message's images, once loading them is asked for, are broken icons
+      buildInputs = [pkgs.gtk4 pkgs.libadwaita pkgs.webkitgtk_6_0 pkgs.glib-networking];
       installPhase = ''
         mkdir -p $out/bin
         cp ${cargoNix.workspaceMembers.rical.build}/bin/rical $out/bin/
@@ -459,15 +461,18 @@
         # rical-mail's HTML view
         pkgs.webkitgtk_6_0
         pkgs.libsoup_3
+        pkgs.glib-networking
 
         # headless GUI screenshots (scripts/screenshot.sh)
         pkgs.sway
         pkgs.grim
         pkgs.wtype
       ];
-      # icons and GSettings schemas for running rical-calendar from the shell
+      # icons and GSettings schemas for running rical-calendar from the shell,
+      # and https for the web view of rical-mail
       shellHook = ''
         export XDG_DATA_DIRS=${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}:${pkgs.adwaita-icon-theme}/share:${pkgs.hicolor-icon-theme}/share:$XDG_DATA_DIRS
+        export GIO_EXTRA_MODULES=${pkgs.glib-networking}/lib/gio/modules:$GIO_EXTRA_MODULES
       '';
     };
   };

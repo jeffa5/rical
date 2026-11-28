@@ -370,14 +370,17 @@ impl Reader {
             && self.prefer_html.get()
             && self.images_for.borrow().as_deref() == Some(o.path.as_path());
         if p.remote_images > 0 && loaded {
-            lines.push((
-                format!(
-                    "Loading {} image{} from the web. The sender can see you opened this.",
-                    p.remote_images,
-                    if p.remote_images == 1 { "" } else { "s" }
-                ),
-                None,
-            ));
+            let mut s = format!(
+                "Loading {} image{} from the web. The sender can see you opened this.",
+                p.remote_images,
+                if p.remote_images == 1 { "" } else { "s" }
+            );
+            // without a TLS backend (glib-networking) WebKit cannot fetch
+            // anything over https, and the images would only be broken icons
+            if !gtk::gio::TlsBackend::default().supports_tls() {
+                s += " This build has no TLS support, so images over https will not load (glib-networking is missing).";
+            }
+            lines.push((s, None));
         } else if p.remote_images > 0 {
             let mut s = format!(
                 "{} image{} it would have loaded from the web {} not loaded",
