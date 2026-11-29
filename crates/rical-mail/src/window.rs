@@ -120,7 +120,7 @@ impl Window {
         folder_header.pack_end(&menu_button);
         let folder_list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Single)
-            .css_classes(["navigation-sidebar"])
+            .css_classes(["navigation-sidebar", "rical-list"])
             .build();
         folder_list.update_property(&[gtk::accessible::Property::Label("Folders")]);
         let folder_scroller = gtk::ScrolledWindow::builder()
