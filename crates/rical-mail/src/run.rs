@@ -31,7 +31,10 @@ pub struct StateValues<'a>(pub &'a State);
 impl Values for StateValues<'_> {
     fn values(&self, key: &str) -> Vec<String> {
         match key {
-            "folder" => self.0.folders.iter().map(|f| f.name.clone()).collect(),
+            "folder" => ["next".to_owned(), "prev".to_owned()]
+                .into_iter()
+                .chain(self.0.folders.iter().map(|f| f.name.clone()))
+                .collect(),
             "identity" => self.0.opts.me.iter().map(|m| m.address.clone()).collect(),
             // what folds in the folder list: everything (*), and every
             // account or folder with folders in it
@@ -173,6 +176,13 @@ impl Window {
             "back" => self.back(),
             "folder" => {
                 let name = p.arg(0).ok_or("which folder?")?;
+                if self.state.borrow().find_folder(name).is_none() {
+                    match name {
+                        "next" => return self.step_folder(true),
+                        "prev" => return self.step_folder(false),
+                        _ => {}
+                    }
+                }
                 let (path, shown) = {
                     let s = self.state.borrow();
                     let f = s.find_folder(name).ok_or(format!("no folder “{name}”"))?;

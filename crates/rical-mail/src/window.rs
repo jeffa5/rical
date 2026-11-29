@@ -993,6 +993,35 @@ impl Window {
         }
     }
 
+    /// Move to the next or previous place in the folder list: a folder, one
+    /// of every account's, or the Outbox (not the names over folders).
+    pub(crate) fn step_folder(self: &Rc<Self>, forward: bool) -> Result<(), String> {
+        let specs = self.folder_specs.borrow().clone();
+        let places: Vec<usize> = specs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r, FolderRow::Folder { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        if places.is_empty() {
+            return Err("no folders".into());
+        }
+        let here = self.folder_list.selected_row().map(|r| r.index() as usize);
+        let at = here.and_then(|h| places.iter().position(|&p| p == h));
+        let next = match (at, forward) {
+            (Some(i), true) => (i + 1) % places.len(),
+            (Some(i), false) => (i + places.len() - 1) % places.len(),
+            (None, true) => 0,
+            (None, false) => places.len() - 1,
+        };
+        let row = self
+            .folder_list
+            .row_at_index(places[next] as i32)
+            .ok_or("no such folder")?;
+        row.activate();
+        Ok(())
+    }
+
     /// The rows of the folder list, and which is where you are.
     fn folder_rows(&self) -> (Vec<FolderRow>, Option<usize>) {
         let s = self.state.borrow();

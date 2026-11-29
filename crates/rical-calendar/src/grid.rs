@@ -390,9 +390,13 @@ impl TimeGrid {
                 if let Some(day) = day {
                     s.date = day;
                 }
+                // a click on empty grid with something selected only
+                // deselects it, it is not a new event
+                let deselecting = hit.is_none() && s.selected.is_some();
                 s.selected = hit.as_ref().map(|h| h.target.clone());
                 let occ = s.selected_occurrence();
                 match (&hit, occ, day) {
+                    _ if deselecting => None,
                     (Some(h), Some(occ), Some(_)) if !all_day && y > h.y + h.h - 6.0 => {
                         Some(DragKind::Resize { occ })
                     }

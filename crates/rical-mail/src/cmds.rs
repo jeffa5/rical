@@ -61,7 +61,10 @@ pub static SPECS: &[Spec] = &[
     Spec {
         aliases: &["cd", "go"],
         args: &[arg("folder", Kind::Dynamic("folder"))],
-        ..spec("folder", "Show a folder")
+        ..spec(
+            "folder",
+            "Show a folder, or the next or previous one in the list",
+        )
     },
     spec("outbox", "Show what is waiting to be sent"),
     Spec {

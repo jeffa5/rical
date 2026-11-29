@@ -78,8 +78,11 @@ impl MonthView {
             let on_number = cell.is_some_and(|(_, cx, cy)| {
                 x - cx < DAY_NUMBER_HEIGHT + 6.0 && y - cy < DAY_NUMBER_HEIGHT
             });
+            let deselecting;
             {
                 let mut s = this.state.borrow_mut();
+                // a click off the chip that was selected only deselects it
+                deselecting = chip.is_none() && s.selected.is_some();
                 if let Some(day) = day {
                     s.date = day;
                 }
@@ -91,7 +94,7 @@ impl MonthView {
             on_change();
             match chip {
                 Some((_, rect)) => this.show_details_at(rect),
-                None if n_press == 1 && day.is_some() && !on_number => {
+                None if n_press == 1 && day.is_some() && !on_number && !deselecting => {
                     let _ = this
                         .area
                         .activate_action("win.run", Some(&"new".to_variant()));
