@@ -65,6 +65,24 @@ pub fn open(win: &Rc<Window>, items: Vec<Item>, label: &str, at: usize) {
     r.fill(at);
 }
 
+/// Open one message in a tab of its own: the reader, with no list.
+pub fn open_one(win: &Rc<Window>, item: Item) {
+    let title: String = item.subject.chars().take(28).collect();
+    let r = Review::new(win, vec![item], "");
+    r.root.set_position(0);
+    if let Some(left) = r.root.start_child() {
+        left.set_visible(false);
+    }
+    let page = win.tabs.append(&r.root);
+    page.set_title(&title);
+    page.set_icon(Some(&gio::ThemedIcon::new("mail-read-symbolic")));
+    *r.page.borrow_mut() = Some(page.clone());
+    win.reviews.borrow_mut().push(r.clone());
+    win.tabs.set_selected_page(&page);
+    r.fill(0);
+    r.reader.body.grab_focus();
+}
+
 impl Review {
     fn new(main: &Rc<Window>, items: Vec<Item>, label: &str) -> Rc<Review> {
         let proportional = main.state.borrow().opts.proportional;

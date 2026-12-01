@@ -173,6 +173,35 @@ impl Window {
                 self.split.set_show_content(true);
                 self.reader.body.grab_focus();
             }
+            "open-tab" => {
+                if self.state.borrow().in_drafts() {
+                    return self.run(
+                        &REGISTRY
+                            .parse("edit", cmds::LIST)
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                let path = self.selected_path()?;
+                let item = {
+                    let s = self.state.borrow();
+                    let m = s
+                        .messages
+                        .iter()
+                        .find(|m| m.path == path)
+                        .ok_or("no message is selected")?;
+                    crate::storage::Item {
+                        path: m.path.clone(),
+                        size: m.size,
+                        flagged: m.flags.flagged,
+                        unread: m.unread(),
+                        from: m.from_name.clone(),
+                        subject: m.subject.clone(),
+                        date: m.date,
+                        keeper: None,
+                    }
+                };
+                crate::review::open_one(self, item);
+            }
             "back" => self.back(),
             "folder" => {
                 let name = p.arg(0).ok_or("which folder?")?;

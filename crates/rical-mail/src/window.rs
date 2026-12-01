@@ -740,6 +740,25 @@ impl Window {
             w.state.borrow_mut().selected = path;
             w.show_message();
         });
+        // a double click opens the message in a tab of its own (claimed, so
+        // the list's own activation, which reads it beside the list, is not
+        // also run)
+        let dbl = gtk::GestureClick::builder()
+            .button(1)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = Rc::downgrade(self);
+        dbl.connect_pressed(move |g, n, _, _| {
+            if n == 2
+                && let Some(w) = weak.upgrade()
+            {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                if let Err(e) = w.execute("open-tab") {
+                    w.toast(&e);
+                }
+            }
+        });
+        self.list.add_controller(dbl);
         let weak = Rc::downgrade(self);
         self.list.connect_activate(move |_, _| {
             if let Some(w) = weak.upgrade() {

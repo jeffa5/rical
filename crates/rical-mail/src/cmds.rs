@@ -57,6 +57,7 @@ pub static SPECS: &[Spec] = &[
         )
     },
     spec("open", "Read the selected message"),
+    spec("open-tab", "Read the selected message in a tab of its own"),
     spec("back", "Clear the search, or go back to the list"),
     Spec {
         aliases: &["cd", "go"],
