@@ -29,6 +29,8 @@ pub fn show(parent: &impl IsA<gtk::Widget>, rect: gdk::Rectangle, occ: &Occurren
         &gtk::Label::builder()
             .label(&calendar)
             .css_classes(["dim-label", "caption"])
+            .selectable(true)
+            .can_focus(false)
             .xalign(0.0)
             .build(),
     );
@@ -49,7 +51,9 @@ pub fn show(parent: &impl IsA<gtk::Widget>, rect: gdk::Rectangle, occ: &Occurren
             .css_classes(["title-3"])
             .wrap(true)
             .max_width_chars(36)
-            .selectable(false)
+            .selectable(true)
+            // focusing a selectable label selects all of it
+            .can_focus(false)
             .xalign(0.0)
             .build(),
     );
@@ -535,6 +539,8 @@ fn people(occ: &Occurrence, state: &State) -> gtk::Box {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .max_width_chars(40)
             .css_classes(["caption"])
+            .selectable(true)
+            .can_focus(false)
             .build();
         if let Some(email) = a
             .email
@@ -591,7 +597,8 @@ fn row(icon: &str, text: &str) -> gtk::Box {
             .label(text)
             .wrap(true)
             .max_width_chars(40)
-            .selectable(false)
+            .selectable(true)
+            .can_focus(false)
             .xalign(0.0)
             .build(),
     );
