@@ -120,7 +120,13 @@ fn file_name(uid: &str) -> String {
 impl Vdir {
     /// What importing `text` would do.
     pub fn plan_import(&self, text: &str) -> anyhow::Result<Plan> {
-        let incoming = Document::parse(text).context("not an iCalendar file")?;
+        let mut incoming = Document::parse(text).context("not an iCalendar file")?;
+        // Booking confirmations often omit the UID: make one up for each.
+        for c in incoming.items_mut() {
+            if c.uid().is_none_or(|u| u.trim().is_empty()) {
+                c.set(Line::new(format!("UID:{}", uuid::Uuid::new_v4())));
+            }
+        }
         let method = incoming
             .root
             .property("METHOD")
@@ -460,6 +466,33 @@ mod tests {
         v.import(&plan, "cal").unwrap();
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("ATTENDEE;CN=Jo;PARTSTAT=ACCEPTED:mailto:jo@example.com"));
+    }
+
+    #[test]
+    fn an_event_without_a_uid_is_given_one() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:A\r\n\
+            DTSTART:20261224T120000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:B\r\n\
+            DTSTART:20261225T120000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let (dir, mut v) = vdir();
+        let plan = v.plan_import(ics).unwrap();
+        assert_eq!(plan.items.len(), 2);
+        assert!(
+            plan.items
+                .iter()
+                .all(|p| p.action == Action::Add && !p.uid.is_empty())
+        );
+        v.import(&plan, "cal").unwrap();
+        let ics_files = std::fs::read_dir(dir.path().join("cal"))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "ics")
+            })
+            .count();
+        assert_eq!(ics_files, 2);
     }
 
     #[test]
