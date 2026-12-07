@@ -48,6 +48,8 @@ impl Window {
             f(self, scope);
             return;
         }
+        // the popover is not modal; don't leave it showing over the dialog
+        crate::details::close();
         let dialog = adw::AlertDialog::new(
             Some(&format!("{verb} repeating event")),
             Some(&format!(
@@ -358,7 +360,7 @@ impl Window {
                 guests.push(g);
             }
         }
-        if !had && !guests.is_empty() && draft.organizer.is_none() {
+        if !task && !had && !guests.is_empty() && draft.organizer.is_none() {
             return Err(
                 "your address is not known: set me = you@example.com in ~/.config/rical-calendar/config"
                     .into(),
