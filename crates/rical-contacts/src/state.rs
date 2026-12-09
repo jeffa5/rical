@@ -115,7 +115,12 @@ impl State {
     }
 
     pub fn search(&mut self) {
-        self.shown = self.index.search(&self.query);
+        let (group, rest) = split_group(&self.query);
+        self.shown = self.index.search(&rest);
+        if let Some(group) = group {
+            let members = self.index.group_members(&group);
+            self.shown.retain(|e| members.contains(e));
+        }
     }
 
     /// The duplicate groups to show, as last worked out (see
@@ -284,4 +289,29 @@ fn save_not_same(pairs: &BTreeSet<(String, String)>) {
         .collect::<Vec<_>>()
         .join("; ");
     rical_ui::uistate::set("not-same", &v);
+}
+
+/// A search as typed: `group:Name` or `group:"Two words"` limits it to a
+/// group; what is left is searched for as ever.
+pub fn split_group(query: &str) -> (Option<String>, String) {
+    let Some(at) = query
+        .match_indices("group:")
+        .map(|(i, _)| i)
+        .find(|&i| i == 0 || query[..i].ends_with(char::is_whitespace))
+    else {
+        return (None, query.to_owned());
+    };
+    let after = &query[at + 6..];
+    let (name, used) = match after.strip_prefix('"') {
+        Some(q) => match q.find('"') {
+            Some(end) => (&q[..end], end + 2),
+            None => (q, after.len()),
+        },
+        None => {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            (&after[..end], end)
+        }
+    };
+    let rest = format!("{} {}", &query[..at], &after[used..]);
+    (Some(name.to_owned()), rest.trim().to_owned())
 }

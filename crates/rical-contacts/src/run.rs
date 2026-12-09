@@ -33,6 +33,7 @@ impl Values for StateValues<'_> {
     fn values(&self, key: &str) -> Vec<String> {
         match key {
             "book" => self.0.books.books.iter().map(|b| b.name.clone()).collect(),
+            "group" => self.0.index.groups().into_iter().map(|g| g.name).collect(),
             _ => Vec::new(),
         }
     }
@@ -68,6 +69,53 @@ impl Window {
                 self.search.set_text(text);
                 self.search.grab_focus();
                 self.search.set_position(-1);
+            }
+            "group" => {
+                let name = p.arg(0).unwrap_or("").trim().to_owned();
+                if self.state.borrow().view != View::People {
+                    self.set_view(View::People);
+                }
+                if !name.is_empty()
+                    && self.state.borrow().index.group_members(&name).is_empty()
+                    && !self
+                        .state
+                        .borrow()
+                        .index
+                        .groups()
+                        .iter()
+                        .any(|g| g.name.eq_ignore_ascii_case(&name))
+                {
+                    return Err(format!("no group called {name}"));
+                }
+                self.search.set_text(&if name.is_empty() {
+                    String::new()
+                } else {
+                    format!("group:\"{name}\"")
+                });
+            }
+            "tag" | "untag" => {
+                let name = p.arg(0).unwrap_or("").trim().to_owned();
+                let id = self.selected_card()?;
+                let mut draft = self
+                    .state
+                    .borrow()
+                    .books
+                    .get(&id)
+                    .map(|c| Draft::of(&c.card()))
+                    .ok_or("no one is selected")?;
+                let has = |d: &Draft| d.categories.iter().any(|t| t.eq_ignore_ascii_case(&name));
+                if p.spec == "tag" {
+                    if has(&draft) {
+                        return Err(format!("they are already in {name}"));
+                    }
+                    draft.categories.push(name);
+                } else {
+                    if !has(&draft) {
+                        return Err(format!("they are not tagged {name}"));
+                    }
+                    draft.categories.retain(|t| !t.eq_ignore_ascii_case(&name));
+                }
+                self.update(&id, &draft)?;
             }
             "select" => self.select(p.arg(0).unwrap()),
             "back" => self.back(),

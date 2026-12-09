@@ -20,7 +20,7 @@ use rical_index::rusqlite::{self, Transaction, params};
 use crate::{
     model::Card,
     search::{self, Field},
-    text::{email_key, name_key, phone_tail},
+    text::{email_key, fold, name_key, phone_tail},
 };
 
 /// One address book: a folder of `.vcf` files.
@@ -215,6 +215,9 @@ pub struct CardRow {
     /// digits of numbers.
     email_keys: Vec<String>,
     phone_tails: Vec<String>,
+    /// Its tags as written, and for a group its members' UIDs.
+    tags: Vec<String>,
+    members: Vec<String>,
 }
 
 impl CardRow {
@@ -251,6 +254,17 @@ impl CardRow {
                 .collect(),
             email_keys,
             phone_tails,
+            tags: card
+                .categories()
+                .into_iter()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .collect(),
+            members: if card.kind() == "group" {
+                card.members()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -260,7 +274,7 @@ pub struct Cards;
 
 impl rical_index::Schema for Cards {
     type Row = Vec<CardRow>;
-    const VERSION: i64 = 3;
+    const VERSION: i64 = 4;
     const TABLES: &'static str = "
         CREATE TABLE cards (
             id INTEGER PRIMARY KEY,
@@ -293,6 +307,13 @@ impl rical_index::Schema for Cards {
         CREATE TABLE keys (card INTEGER NOT NULL, file INTEGER NOT NULL, kind INTEGER NOT NULL, key TEXT NOT NULL);
         CREATE INDEX keys_key ON keys (kind, key);
         CREATE INDEX keys_file ON keys (file);
+        -- the groups a card is in by tag (CATEGORIES), and the members (by
+        -- UID) of a group card (KIND:group); the tag folded to compare
+        CREATE TABLE tags (file INTEGER NOT NULL, idx INTEGER NOT NULL, tag TEXT NOT NULL, tag_key TEXT NOT NULL);
+        CREATE INDEX tags_file ON tags (file);
+        CREATE INDEX tags_key ON tags (tag_key);
+        CREATE TABLE members (file INTEGER NOT NULL, idx INTEGER NOT NULL, uid TEXT NOT NULL);
+        CREATE INDEX members_file ON members (file);
     ";
     const FORGET: &'static [&'static str] = &[
         "DELETE FROM cards WHERE file = ?1",
@@ -300,6 +321,8 @@ impl rical_index::Schema for Cards {
         "DELETE FROM phones WHERE file = ?1",
         "DELETE FROM emails WHERE file = ?1",
         "DELETE FROM keys WHERE file = ?1",
+        "DELETE FROM tags WHERE file = ?1",
+        "DELETE FROM members WHERE file = ?1",
     ];
 
     fn extract(&self, path: &Path) -> Result<Vec<CardRow>, String> {
@@ -322,6 +345,10 @@ impl rical_index::Schema for Cards {
             tx.prepare_cached("INSERT INTO emails (card, file, address) VALUES (?1, ?2, ?3)")?;
         let mut key =
             tx.prepare_cached("INSERT INTO keys (card, file, kind, key) VALUES (?1, ?2, ?3, ?4)")?;
+        let mut tag = tx
+            .prepare_cached("INSERT INTO tags (file, idx, tag, tag_key) VALUES (?1, ?2, ?3, ?4)")?;
+        let mut member =
+            tx.prepare_cached("INSERT INTO members (file, idx, uid) VALUES (?1, ?2, ?3)")?;
         for (idx, r) in rows.iter().enumerate() {
             card.execute(params![
                 file, idx as i64, r.uid, r.kind, r.name, r.sort, r.detail, r.name_key
@@ -342,6 +369,12 @@ impl rical_index::Schema for Cards {
             for k in &r.phone_tails {
                 key.execute(params![id, file, 1, k])?;
             }
+            for t in &r.tags {
+                tag.execute(params![file, idx as i64, t, fold(t)])?;
+            }
+            for m in &r.members {
+                member.execute(params![file, idx as i64, m])?;
+            }
         }
         Ok(())
     }
@@ -357,6 +390,8 @@ pub struct Listed {
     pub name: String,
     pub sort: String,
     pub detail: String,
+    /// "individual", "group"…
+    pub kind: String,
 }
 
 /// One card as finding duplicates needs it.
@@ -671,7 +706,7 @@ impl Books {
     pub fn listed(&self) -> Vec<Listed> {
         let conn = self.index.conn();
         let st = conn.prepare_cached(
-            "SELECT c.file, f.path, c.idx, c.uid, c.name, c.sort, c.detail
+            "SELECT c.file, f.path, c.idx, c.uid, c.name, c.sort, c.detail, c.kind
              FROM cards c JOIN files f ON f.id = c.file ORDER BY f.path, c.idx",
         );
         st.and_then(|mut st| {
@@ -686,6 +721,7 @@ impl Books {
                     name: r.get(4)?,
                     sort: r.get(5)?,
                     detail: r.get(6)?,
+                    kind: r.get(7)?,
                 })
             })?
             .collect()

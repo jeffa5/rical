@@ -53,6 +53,42 @@ pub static SPECS: &[Spec] = &[
     },
     spec("back", "Clear the search, or go back to the list"),
     Spec {
+        contexts: PEOPLE,
+        args: &[Arg {
+            name: "name",
+            kind: Kind::Dynamic("group"),
+            optional: true,
+            rest: true,
+        }],
+        ..spec(
+            "group",
+            "Show only the people in a group (a tag or a group card); without a name, everyone",
+        )
+    },
+    Spec {
+        contexts: PEOPLE,
+        args: &[Arg {
+            name: "name",
+            kind: Kind::Dynamic("group"),
+            optional: false,
+            rest: true,
+        }],
+        ..spec("tag", "Put the selected contact in a group (adds a tag)")
+    },
+    Spec {
+        contexts: PEOPLE,
+        args: &[Arg {
+            name: "name",
+            kind: Kind::Dynamic("group"),
+            optional: false,
+            rest: true,
+        }],
+        ..spec(
+            "untag",
+            "Take the selected contact out of a group (removes the tag)",
+        )
+    },
+    Spec {
         aliases: &["add"],
         args: &[Arg {
             name: "who",

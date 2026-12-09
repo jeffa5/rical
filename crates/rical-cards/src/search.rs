@@ -32,6 +32,13 @@ pub enum Field {
     Other = 5,
 }
 
+/// A group (a tag, or a group card) and how many people are in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInfo {
+    pub name: String,
+    pub people: usize,
+}
+
 /// One card in the index: what lists show and sort by.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -42,6 +49,8 @@ pub struct Entry {
     /// organisation.
     pub detail: String,
     pub book: usize,
+    /// "individual", "group"…
+    pub kind: String,
     /// The same card (by UID) in other address books.
     pub copies: Vec<CardId>,
 }
@@ -88,6 +97,7 @@ impl Index {
                 sort: l.sort,
                 detail: l.detail,
                 book,
+                kind: l.kind,
                 copies: Vec::new(),
             });
         }
@@ -174,6 +184,86 @@ impl Index {
         out.into_iter().map(|(e, _)| e as usize).collect()
     }
 
+    /// Every group: each tag in use and each group card, by name, with how
+    /// many people are in it.
+    pub fn groups(&self) -> Vec<GroupInfo> {
+        let conn = self.db.conn();
+        let mut out: Vec<GroupInfo> = Vec::new();
+        let mut by_key: HashMap<String, usize> = HashMap::new();
+        let mut add = |name: String, n: usize| {
+            let key = fold(&name);
+            match by_key.get(&key) {
+                Some(&i) => out[i].people = out[i].people.max(n),
+                None => {
+                    by_key.insert(key, out.len());
+                    out.push(GroupInfo { name, people: n });
+                }
+            }
+        };
+        if let Ok(mut st) = conn
+            .prepare_cached("SELECT MIN(tag), COUNT(*) FROM tags GROUP BY tag_key ORDER BY tag_key")
+            && let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))
+        {
+            for (name, n) in rows.flatten() {
+                add(name, n);
+            }
+        }
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.kind == "group" {
+                add(e.name.clone(), self.group_cards(i).len());
+            }
+        }
+        out.sort_by_key(|g| fold(&g.name));
+        out
+    }
+
+    /// The members of the group card at entry `e`.
+    fn group_cards(&self, e: usize) -> Vec<u32> {
+        let id = &self.entries[e].id;
+        let conn = self.db.conn();
+        let Ok(mut st) = conn.prepare_cached(
+            "SELECT c.file, c.idx FROM members m JOIN files f ON f.id = m.file
+             JOIN cards c ON c.uid = m.uid
+             WHERE f.path = ?1 AND m.idx = ?2",
+        ) else {
+            return Vec::new();
+        };
+        let path = rical_index::bytes(&id.path);
+        st.query_map(params![path, id.index as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|c| self.by_card.get(&c).copied())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The people in the group called `name` (a tag, or a group card, in
+    /// any case or accents), as entries.
+    pub fn group_members(&self, name: &str) -> std::collections::HashSet<usize> {
+        let key = fold(name.trim());
+        let mut out = std::collections::HashSet::new();
+        let conn = self.db.conn();
+        if let Ok(mut st) = conn.prepare_cached("SELECT file, idx FROM tags WHERE tag_key = ?1")
+            && let Ok(rows) = st.query_map(params![key], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+        {
+            out.extend(
+                rows.flatten()
+                    .filter_map(|c| self.by_card.get(&c).map(|&e| e as usize)),
+            );
+        }
+        drop(conn);
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.kind == "group" && fold(&e.name) == key {
+                out.extend(self.group_cards(i).into_iter().map(|e| e as usize));
+            }
+        }
+        out
+    }
     /// The entry for a card, if it is indexed.
     pub fn position(&self, id: &CardId) -> Option<usize> {
         self.entries.iter().position(|e| &e.id == id)
@@ -511,5 +601,52 @@ mod phone_tests {
         assert!(names(&index, "900123 7700").is_empty());
         // with a name
         assert_eq!(names(&index, "sam 07700"), ["Sam Lee"]);
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::{GroupInfo, tests::books};
+
+    #[test]
+    fn tags_and_group_cards_are_groups() {
+        let (_d, b) = books(&[
+            "UID:a\r\nFN:Sam Lee\r\nCATEGORIES:Work,Friends\r\n",
+            "UID:b\r\nFN:Jo Park\r\nCATEGORIES:friends\r\n",
+            "UID:c\r\nFN:Ana Silva\r\n",
+            "UID:g\r\nKIND:group\r\nFN:Family\r\nMEMBER:urn:uuid:b\r\nMEMBER:urn:uuid:c\r\n",
+        ]);
+        let index = super::Index::build(&b);
+        let name = |i: usize| index.entries[i].name.clone();
+        let members = |g: &str| {
+            let mut m = index
+                .group_members(g)
+                .into_iter()
+                .map(name)
+                .collect::<Vec<_>>();
+            m.sort();
+            m
+        };
+        // one list, whatever the case; a tag's name as first written
+        assert_eq!(
+            index.groups(),
+            [
+                GroupInfo {
+                    name: "Family".into(),
+                    people: 2
+                },
+                GroupInfo {
+                    name: "Friends".into(),
+                    people: 2
+                },
+                GroupInfo {
+                    name: "Work".into(),
+                    people: 1
+                },
+            ]
+        );
+        assert_eq!(members("friends"), ["Jo Park", "Sam Lee"]);
+        assert_eq!(members("Family"), ["Ana Silva", "Jo Park"]);
+        assert!(members("nobody").is_empty());
     }
 }
