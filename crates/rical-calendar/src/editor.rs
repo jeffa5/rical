@@ -347,11 +347,11 @@ pub fn open(
         known,
         !options.invitation,
     );
-    // tasks have no guests
-    guests.group.set_visible(draft.kind == Kind::Event);
+    // an event has guests, a task is assigned to people
+    guests.set_task(draft.kind == Kind::Todo);
     {
-        let g = guests.group.clone();
-        kind.connect_selected_notify(move |k| g.set_visible(k.selected() == 0));
+        let g = guests.clone();
+        kind.connect_selected_notify(move |k| g.set_task(k.selected() != 0));
     }
     // who the invitations go out as depends on the calendar's account
     let sender_of = {
@@ -550,10 +550,17 @@ pub fn open(
                 .map(|(id, _)| id.clone())
                 .unwrap_or_default();
             // guests, unless they are someone else's to change
-            let chosen = (kind == Kind::Event && !invitation).then(|| guests.value());
-            let organizer = state.borrow().organizer_for(&calendar);
+            let chosen =
+                (matches!(kind, Kind::Event | Kind::Todo) && !invitation).then(|| guests.value());
+            // assigning a task needs no organiser: nothing is sent for it
+            let organizer = (kind == Kind::Event)
+                .then(|| state.borrow().organizer_for(&calendar))
+                .flatten();
             let had_guests = original.guests.as_ref().is_some_and(|g| !g.is_empty());
-            if chosen.as_ref().is_some_and(|g| !g.is_empty()) && organizer.is_none() && !had_guests
+            if kind == Kind::Event
+                && chosen.as_ref().is_some_and(|g| !g.is_empty())
+                && organizer.is_none()
+                && !had_guests
             {
                 guests.set_sender(None);
                 guests.group.add_css_class("error");

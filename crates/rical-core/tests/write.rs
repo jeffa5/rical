@@ -1707,3 +1707,73 @@ fn attachments_are_read_and_survive_an_edit() {
         2
     );
 }
+
+#[test]
+fn doing_a_repeat_drops_overrides_it_moved_past() {
+    let london = chrono_tz::Europe::London;
+    let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+    let (dir, mut vdir) = setup(&[(
+        "home/fin.ics",
+        "
+        BEGIN:VTODO
+        UID:fin
+        DTSTAMP:20261101T000000Z
+        DTSTART;TZID=Europe/London:20261129T100000
+        DUE;TZID=Europe/London:20261129T103000
+        RRULE:FREQ=MONTHLY
+        SUMMARY:Update finances
+        END:VTODO
+        BEGIN:VTODO
+        UID:fin
+        DTSTAMP:20261101T000000Z
+        RECURRENCE-ID;TZID=Europe/London:20261129T100000
+        DTSTART;TZID=Europe/London:20261129T113000
+        DUE;TZID=Europe/London:20261129T123000
+        SUMMARY:Update finances
+        END:VTODO
+        ",
+    )]);
+    let t = vdir.tasks().into_iter().find(|t| t.uid == "fin").unwrap();
+    vdir.set_done_on(&t, true, day(29), london).unwrap();
+    let text = fs::read_to_string(dir.path().join("home/fin.ics")).unwrap();
+    assert!(
+        text.contains("DTSTART;TZID=Europe/London:20261229T100000\r\n"),
+        "{text}"
+    );
+    assert!(!text.contains("RECURRENCE-ID"), "{text}");
+}
+
+#[test]
+fn a_task_is_assigned_and_keeps_its_assignee_through_an_edit() {
+    let (dir, mut vdir) = setup(&[(
+        "home/t.ics",
+        "
+        BEGIN:VTODO
+        UID:t
+        DTSTAMP:20261101T000000Z
+        SUMMARY:Pay rent
+        END:VTODO
+        ",
+    )]);
+    let t = vdir.tasks().into_iter().find(|t| t.uid == "t").unwrap();
+    let occ = t.on_day(chrono::NaiveDate::from_ymd_opt(2026, 11, 2).unwrap());
+    let mut draft = vdir.draft(&occ);
+    draft.guests = Some(vec![rical_core::write::Guest {
+        email: "jo@example.com".into(),
+        name: Some("Jo".into()),
+    }]);
+    vdir.update(&occ, Scope::All, &draft, None).unwrap();
+    let text = fs::read_to_string(dir.path().join("home/t.ics")).unwrap();
+    assert!(text.contains("mailto:jo@example.com"), "{text}");
+    assert!(!text.contains("ORGANIZER"), "{text}");
+
+    // an edit of the title alone leaves the assignee
+    let t = vdir.tasks().into_iter().find(|t| t.uid == "t").unwrap();
+    assert_eq!(t.attendees.len(), 1);
+    let occ = t.on_day(chrono::NaiveDate::from_ymd_opt(2026, 11, 2).unwrap());
+    let mut draft = vdir.draft(&occ);
+    draft.summary = "Pay the rent".into();
+    vdir.update(&occ, Scope::All, &draft, None).unwrap();
+    let text = fs::read_to_string(dir.path().join("home/t.ics")).unwrap();
+    assert!(text.contains("mailto:jo@example.com"), "{text}");
+}

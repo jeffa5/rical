@@ -32,6 +32,8 @@ pub struct Task {
     pub recurring: bool,
     /// For a subtask, its parent task's UID (RELATED-TO;RELTYPE=PARENT).
     pub parent: Option<String>,
+    /// Who it is assigned to (ATTENDEE).
+    pub attendees: Vec<crate::occurrence::Person>,
 }
 
 impl Task {
@@ -70,7 +72,7 @@ impl Task {
             due: self.due,
             alarms: Vec::new(),
             organizer: None,
-            attendees: Vec::new(),
+            attendees: self.attendees.clone(),
             conferences: Vec::new(),
             attachments: Vec::new(),
             parent: self.parent.clone(),
@@ -272,6 +274,20 @@ impl Vdir {
             .context("task not found in file")?;
         f(c);
         crate::write::touch(c);
+        // A repeat moved past its overrides leaves them before DTSTART, where
+        // no repeat falls: DAVx5 and jtx refuse such a task, so drop them.
+        let first = c
+            .property("DTSTART")
+            .or_else(|| c.property("DUE"))
+            .and_then(Line::when);
+        if let Some(first) = first {
+            let first = first.to_utc(Tz::UTC);
+            doc.remove_where(|o| {
+                o.name == "VTODO"
+                    && o.uid() == Some(task.uid.as_str())
+                    && o.recurrence_id().is_some_and(|r| r.to_utc(Tz::UTC) < first)
+            });
+        }
         let change = Change {
             path: task.path.clone(),
             before: Some(before),
@@ -349,8 +365,8 @@ impl Vdir {
         let range = from..after + chrono::TimeDelta::days(366 * 5);
         let starts = crate::occurrence::expand(&task.calendar, components, &range, Tz::UTC)
             .into_iter()
-            .filter(|o| o.recurrence_id.is_some())
-            .map(|o| o.start.to_utc(Tz::UTC))
+            // by the slot each repeat is of, not where an override moved it
+            .filter_map(|o| o.recurrence_id.map(|r| r.to_utc(Tz::UTC)))
             .filter(|s| *s >= from)
             .collect::<Vec<_>>();
         let next = starts.iter().filter(|s| **s > after).min()?;
@@ -395,5 +411,6 @@ fn task_of(calendar: &str, c: &crate::AnyComponent) -> Task {
             .filter(|p| *p > 0),
         recurring: c.property_value("RRULE").is_some(),
         parent: crate::occurrence::parent_of(c),
+        attendees: crate::occurrence::people(c, "ATTENDEE"),
     }
 }

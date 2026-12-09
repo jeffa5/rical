@@ -3,7 +3,10 @@
 //! suggestion, Enter or Tab adds it; an address that is not known can be
 //! typed in full.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -24,6 +27,10 @@ pub struct GuestsEditor {
     known: Rc<Vec<Known>>,
     /// What each suggestion row adds.
     shown: RefCell<Vec<Guest>>,
+    /// Whether it is a task's assignees rather than an event's guests.
+    task: Cell<bool>,
+    /// The sender last set, for when it turns back into an event.
+    sender: RefCell<Option<String>>,
 }
 
 /// Text typed as a whole address, perhaps as `Name <addr>`.
@@ -88,6 +95,8 @@ impl GuestsEditor {
             list,
             known,
             shown: RefCell::new(Vec::new()),
+            task: Cell::new(false),
+            sender: RefCell::new(None),
         });
         for g in initial {
             this.add(g.clone(), editable);
@@ -143,18 +152,43 @@ impl GuestsEditor {
         this
     }
 
+    /// Word it for a task (who it is assigned to) or an event (guests).
+    /// Journal entries have neither: the caller hides the group.
+    pub fn set_task(&self, task: bool) {
+        self.task.set(task);
+        self.group.remove_css_class("error");
+        if task {
+            self.group.set_title("Assigned to");
+            if self.entry.is_visible() {
+                self.group.set_description(Some(
+                    "Added as attendees of the task, which clients such as \
+                     Nextcloud Tasks show as assigned. rical sends no email.",
+                ));
+            }
+        } else {
+            self.group.set_title("Guests");
+            self.describe();
+        }
+    }
+
     /// Say who the invitations go out as, for the chosen calendar.
     pub fn set_sender(&self, sender: Option<&str>) {
-        if !self.entry.is_visible() {
+        *self.sender.borrow_mut() = sender.map(str::to_owned);
+        self.describe();
+    }
+
+    fn describe(&self) {
+        if !self.entry.is_visible() || self.task.get() {
             return;
         }
         self.group.remove_css_class("error");
-        self.group.set_description(Some(&match sender {
-            Some(s) => format!("Invitations go out from your server as {s} when this syncs."),
-            None => "Your address is not known: set `me = you@example.com` in \
-                     ~/.config/rical-calendar/config to invite people."
-                .to_owned(),
-        }));
+        self.group
+            .set_description(Some(&match self.sender.borrow().as_deref() {
+                Some(s) => format!("Invitations go out from your server as {s} when this syncs."),
+                None => "Your address is not known: set `me = you@example.com` in \
+                         ~/.config/rical-calendar/config to invite people."
+                    .to_owned(),
+            }));
     }
 
     pub fn value(&self) -> Vec<Guest> {

@@ -205,7 +205,7 @@ pub static SPECS: &[Spec] = &[
         }],
         ..spec(
             "invite",
-            "Invite people to the selected event (addresses; names complete)",
+            "Invite people to the selected event, or assign the selected task to them (addresses; names complete)",
         )
     },
     Spec {
@@ -215,7 +215,10 @@ pub static SPECS: &[Spec] = &[
             optional: false,
             rest: true,
         }],
-        ..spec("uninvite", "Take people off the selected event's guests")
+        ..spec(
+            "uninvite",
+            "Take people off the selected event's guests or task's assignees",
+        )
     },
     spec(
         "accept",

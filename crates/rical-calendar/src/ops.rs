@@ -337,8 +337,9 @@ impl Window {
         remove: &[String],
     ) -> Result<(), String> {
         let occ = self.current_item().ok_or("select an event first")?;
-        if occ.kind != rical_core::Kind::Event {
-            return Err("only events have guests".into());
+        let task = occ.kind == rical_core::Kind::Todo;
+        if occ.kind != rical_core::Kind::Event && !task {
+            return Err("only events and tasks have guests".into());
         }
         let mut draft = {
             let state = self.state.borrow();
@@ -346,7 +347,9 @@ impl Window {
                 return Err("it is someone else's event".into());
             }
             let mut draft = state.vdir.draft(&occ);
-            draft.organizer = state.organizer_for(&occ.calendar);
+            draft.organizer = (!task)
+                .then(|| state.organizer_for(&occ.calendar))
+                .flatten();
             draft
         };
         let guests = draft.guests.get_or_insert_with(Vec::new);
@@ -525,6 +528,7 @@ impl Window {
                 w.forced_scope.set(None);
             }
         });
+        crate::details::close();
         alert.present(Some(&self.window));
     }
 
