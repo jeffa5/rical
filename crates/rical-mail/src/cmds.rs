@@ -271,9 +271,15 @@ pub static SPECS: &[Spec] = &[
     },
     Spec {
         aliases: &["person"],
+        args: &[Arg {
+            name: "address",
+            kind: Kind::Text("address"),
+            optional: true,
+            rest: false,
+        }],
         ..spec(
             "contact",
-            "Open the sender in the contacts (add them if new)",
+            "Open the sender, or the given address, in the contacts (add them if new)",
         )
     },
     Spec {

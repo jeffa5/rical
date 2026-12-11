@@ -379,7 +379,7 @@ impl Window {
             "invite" => self.open_invite()?,
             "unsubscribe" => self.unsubscribe()?,
             "rsvp" => self.rsvp(p.arg(0).unwrap_or("accept"))?,
-            "contact" => self.open_contact()?,
+            "contact" => self.open_contact(p.arg(0))?,
             "view" => {
                 let html = match p.arg(0) {
                     Some("html") => true,
@@ -1151,9 +1151,22 @@ impl Window {
         Ok(())
     }
 
-    fn open_contact(self: &Rc<Self>) -> Result<(), String> {
+    fn open_contact(self: &Rc<Self>, address: Option<&str>) -> Result<(), String> {
         let o = self.opened()?;
-        let who = o.from.first().ok_or("the message has no sender")?.clone();
+        let who = match address {
+            // someone in the header: the name the message gave them
+            Some(a) => o
+                .from
+                .iter()
+                .chain(&o.reply_to)
+                .chain(&o.to)
+                .chain(&o.cc)
+                .chain(&o.bcc)
+                .find(|m| m.address.eq_ignore_ascii_case(a))
+                .cloned()
+                .unwrap_or_else(|| rical_maildir::addr::Mailbox::new("", a)),
+            None => o.from.first().ok_or("the message has no sender")?.clone(),
+        };
         let cmd = self.state.borrow().opts.contacts_app.clone();
         // in the address books already: open that card
         let found = {

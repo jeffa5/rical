@@ -93,11 +93,32 @@ fn value_label(text: &str) -> gtk::Label {
         .build()
 }
 
-fn people(list: &[Mailbox]) -> String {
-    list.iter()
-        .map(Mailbox::display)
+/// The people as links, each opening them in the contacts app.
+fn people_label(list: &[Mailbox]) -> Option<gtk::Label> {
+    if list.is_empty() {
+        return None;
+    }
+    let markup = list
+        .iter()
+        .map(|m| {
+            format!(
+                "<a href=\"contact:{}\">{}</a>",
+                glib::markup_escape_text(&m.address),
+                glib::markup_escape_text(&m.display())
+            )
+        })
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    let l = value_label("");
+    l.set_markup(&markup);
+    l.connect_activate_link(|l, uri| {
+        let Some(addr) = uri.strip_prefix("contact:") else {
+            return glib::Propagation::Proceed;
+        };
+        let _ = l.activate_action("win.run", Some(&format!("contact {addr}").to_variant()));
+        glib::Propagation::Stop
+    });
+    Some(l)
 }
 
 impl Reader {
@@ -293,12 +314,9 @@ impl Reader {
             self.heads.remove(&c);
         }
         let mut row = 0;
-        let mut add = |name: &str, value: &str, extra: Option<gtk::Widget>| {
-            if value.is_empty() {
-                return;
-            }
+        let mut add_label = |name: &str, v: Option<gtk::Label>, extra: Option<gtk::Widget>| {
+            let Some(v) = v else { return };
             self.heads.attach(&dim_label(name), 0, row, 1, 1);
-            let v = value_label(value);
             match extra {
                 Some(w) => {
                     let b = gtk::Box::builder().spacing(6).build();
@@ -318,16 +336,20 @@ impl Reader {
                 .build()
                 .upcast::<gtk::Widget>()
         });
-        add("From", &people(&o.from), known);
+        add_label("From", people_label(&o.from), known);
         if !o.reply_to.is_empty() && o.reply_to != o.from {
-            add("Reply-To", &people(&o.reply_to), None);
+            add_label("Reply-To", people_label(&o.reply_to), None);
         }
-        add("To", &people(&o.to), None);
-        add("Cc", &people(&o.cc), None);
-        add("Bcc", &people(&o.bcc), None);
-        add("Date", &o.date.map(full_date).unwrap_or_default(), None);
+        add_label("To", people_label(&o.to), None);
+        add_label("Cc", people_label(&o.cc), None);
+        add_label("Bcc", people_label(&o.bcc), None);
+        add_label(
+            "Date",
+            text_label(&o.date.map(full_date).unwrap_or_default()),
+            None,
+        );
         if let Some(n) = note {
-            add("Status", n, None);
+            add_label("Status", text_label(n), None);
         }
         if let Some(l) = &o.list_id {
             let unsub = (!o.unsubscribe.is_empty()).then(|| {
@@ -340,7 +362,7 @@ impl Reader {
                     .build()
                     .upcast::<gtk::Widget>()
             });
-            add("List", l, unsub);
+            add_label("List", text_label(l), unsub);
         }
 
         self.show_privacy(o);
@@ -366,42 +388,42 @@ impl Reader {
         }
         let p = &o.privacy;
         let mut lines: Vec<(String, Option<(&str, &str)>)> = Vec::new();
-        let loaded = o.has_html
-            && self.prefer_html.get()
-            && self.images_for.borrow().as_deref() == Some(o.path.as_path());
-        if p.remote_images > 0 && loaded {
-            let mut s = format!(
-                "Loading {} image{} from the web. The sender can see you opened this.",
-                p.remote_images,
-                if p.remote_images == 1 { "" } else { "s" }
-            );
-            // without a TLS backend (glib-networking) WebKit cannot fetch
-            // anything over https, and the images would only be broken icons
-            if !gtk::gio::TlsBackend::default().supports_tls() {
-                s += " This build has no TLS support, so images over https will not load (glib-networking is missing).";
-            }
-            lines.push((s, None));
-        } else if p.remote_images > 0 {
-            let mut s = format!(
-                "{} image{} it would have loaded from the web {} not loaded",
-                p.remote_images,
-                if p.remote_images == 1 { "" } else { "s" },
-                if p.remote_images == 1 { "was" } else { "were" }
-            );
-            if p.tracking_pixels > 0 {
-                s += &format!(
-                    ", including {} tracking pixel{} that tell{} the sender you opened it",
-                    p.tracking_pixels,
-                    if p.tracking_pixels == 1 { "" } else { "s" },
-                    if p.tracking_pixels == 1 { "s" } else { "" }
+        // (label, command, what it means, can be pressed)
+        let mut buttons: Vec<(&str, &str, String, bool)> = Vec::new();
+        let html = o.has_html && self.prefer_html.get();
+        let loaded = html && self.images_for.borrow().as_deref() == Some(o.path.as_path());
+        if p.remote_images > 0 {
+            let n = p.remote_images;
+            let s = if n == 1 { "" } else { "s" };
+            if loaded {
+                let mut t = format!(
+                    "Loading {n} image{s} from the web. The sender can see you opened this."
                 );
+                // without a TLS backend (glib-networking) WebKit cannot fetch
+                // anything over https, and the images would only be broken icons
+                if !gtk::gio::TlsBackend::default().supports_tls() {
+                    t += " This build has no TLS support, so images over https will not load (glib-networking is missing).";
+                }
+                buttons.push(("Images loaded", "images", t, false));
+            } else {
+                let mut t = format!(
+                    "{n} image{s} it would have loaded from the web {} not loaded",
+                    if n == 1 { "was" } else { "were" }
+                );
+                if p.tracking_pixels > 0 {
+                    let k = p.tracking_pixels;
+                    t += &format!(
+                        ", including {k} tracking pixel{} that tell{} the sender you opened it",
+                        if k == 1 { "" } else { "s" },
+                        if k == 1 { "s" } else { "" }
+                    );
+                }
+                t += ".";
+                if html {
+                    t += " Press to load them.";
+                }
+                buttons.push(("Load images", "images", t, html));
             }
-            s += ".";
-            let can = o.has_html && self.prefer_html.get();
-            if can {
-                s += " I loads them.";
-            }
-            lines.push((s, can.then_some(("Load images", "images"))));
         }
         if let Some(who) = &p.read_receipt {
             lines.push((
@@ -421,21 +443,23 @@ impl Reader {
                 Some(("Links", "links")),
             ));
         }
-        if o.has_html && self.prefer_html.get() {
-            let s = if loaded {
+        if html {
+            let t = if loaded {
                 "Shown as its HTML, with its images from the web. h shows it as text."
             } else {
                 "Shown as its HTML, with nothing loaded from the web. h shows it as text."
             };
-            lines.push((s.to_owned(), Some(("Show as text", "view text"))));
+            buttons.push(("Show as text", "view text", t.to_owned(), true));
         } else if o.body.kind == BodyKind::Html {
-            lines.push((
+            buttons.push((
+                "Show HTML",
+                "view html",
                 "This message is HTML, shown as text. h shows its HTML.".to_owned(),
-                Some(("Show HTML", "view html")),
+                true,
             ));
         }
         for (l, button) in &lines {
-            let warn = p.misleading_links > 0 && l.contains("link") && !l.contains("HTML");
+            let warn = p.misleading_links > 0 && l.contains("link");
             let b = gtk::Box::builder().spacing(8).build();
             b.add_css_class("card");
             b.set_margin_top(0);
@@ -472,6 +496,26 @@ impl Reader {
                 );
             }
             self.banner.append(&b);
+        }
+        if !buttons.is_empty() {
+            let row = gtk::Box::builder()
+                .spacing(8)
+                .homogeneous(true)
+                .margin_bottom(4)
+                .build();
+            for (text, cmd, tip, sensitive) in &buttons {
+                row.append(
+                    &gtk::Button::builder()
+                        .label(*text)
+                        .tooltip_text(tip)
+                        .sensitive(*sensitive)
+                        .hexpand(true)
+                        .action_name("win.run")
+                        .action_target(&cmd.to_variant())
+                        .build(),
+                );
+            }
+            self.banner.append(&row);
         }
     }
 
@@ -1061,4 +1105,8 @@ impl Reader {
     pub fn showing_html(&self) -> bool {
         self.body_stack.visible_child_name().as_deref() == Some("html")
     }
+}
+
+fn text_label(text: &str) -> Option<gtk::Label> {
+    (!text.is_empty()).then(|| value_label(text))
 }
